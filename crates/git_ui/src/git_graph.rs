@@ -3410,6 +3410,9 @@ impl GitGraph {
         let context_menu = ContextMenu::build(window, cx, |mut context_menu, _window, _cx| {
             context_menu = context_menu.context(focus_handle).header("Columns");
             for (col_idx, label) in columns.iter().enumerate() {
+                if !is_path_history && col_idx == REFS_COLUMN_INDEX {
+                    continue;
+                }
                 let is_visible = !filter.get(col_idx).copied().unwrap_or(false);
                 // Disable hiding the last remaining visible column.
                 let can_toggle = !is_visible || visible_count > 1;
@@ -5565,6 +5568,21 @@ impl workspace::SerializableItem for GitGraph {
                         // guarantees at least one column stays visible.
                         if mask.iter().any(|is_hidden| !is_hidden) {
                             graph.column_visibility = TableRow::from_vec(mask, cols);
+                        }
+                        if !graph.is_path_history()
+                            && let Some(is_refs_hidden) = graph
+                                .column_visibility
+                                .as_mut_slice()
+                                .get_mut(REFS_COLUMN_INDEX)
+                        {
+                            *is_refs_hidden = true;
+                        }
+                        if graph.column_visibility.as_slice().iter().all(|is_hidden| *is_hidden) {
+                            for (col_idx, is_hidden) in
+                                graph.column_visibility.as_mut_slice().iter_mut().enumerate()
+                            {
+                                *is_hidden = col_idx == REFS_COLUMN_INDEX;
+                            }
                         }
                     }
 
