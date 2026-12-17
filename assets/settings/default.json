@@ -1095,6 +1095,8 @@
   "git_graph": {
     // Show "absolute" or "relative" dates in graph rows.
     "date_style": "absolute",
+    // Show the selected commit's details "bottom" (below the commit list) or "right".
+    "details_position": "bottom",
   },
   "git_panel": {
     // Show "relative" or "absolute" dates in commit history.

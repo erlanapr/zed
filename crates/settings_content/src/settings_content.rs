@@ -1010,6 +1010,34 @@ pub struct GitGraphSettingsContent {
     ///
     /// Default: absolute
     pub date_style: Option<GitDateStyle>,
+
+    /// Where the selected commit's details panel is shown.
+    ///
+    /// Default: bottom
+    pub details_position: Option<GitGraphDetailsPosition>,
+}
+
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GitGraphDetailsPosition {
+    /// Show the details panel to the right of the commit list.
+    Right,
+    /// Show the details panel below the commit list.
+    #[default]
+    Bottom,
 }
 
 #[derive(
