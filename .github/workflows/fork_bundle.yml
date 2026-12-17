@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: fork_bundle
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
@@ -45,6 +49,16 @@ jobs:
       ZED_WORKSPACE: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v4
+      - name: Expose Visual Studio at the path bundle-windows.ps1 expects
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $installPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $expectedPath = "C:\Program Files\Microsoft Visual Studio\2022\Community"
+          if (-not (Test-Path $expectedPath)) {
+            New-Item -ItemType Junction -Path $expectedPath -Target $installPath | Out-Null
+          }
+          Get-Item "$expectedPath\Common7\Tools\Launch-VsDevShell.ps1"
       - name: Bundle
         shell: pwsh
         run: |
