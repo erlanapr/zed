@@ -1,0 +1,74 @@
+name: fork_bundle
+
+on:
+  push:
+    branches:
+      - vscode-git-graph
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: '1'
+  RELEASE_TAG: v1.33.0-vscode-git-graph
+
+jobs:
+  bundle_linux_x86_64:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force
+          df -h /
+      - uses: actions/checkout@v4
+      - name: Install Linux dependencies
+        run: ./script/linux
+      - name: Download WASI SDK
+        run: ./script/download-wasi-sdk
+      - name: Bundle
+        run: ./script/bundle-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zed-linux-x86_64
+          path: target/release/zed-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  bundle_windows_x86_64:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    env:
+      ZED_WORKSPACE: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bundle
+        shell: pwsh
+        run: |
+          $env:RELEASE_VERSION = (Select-String -Path crates/zed/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          script/bundle-windows.ps1 -Architecture x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zed-windows-x86_64
+          path: target/Zed-x86_64.exe
+          if-no-files-found: error
+
+  upload_to_release:
+    needs: [bundle_linux_x86_64, bundle_windows_x86_64]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mv artifacts/zed-linux-x86_64/zed-linux-x86_64.tar.gz "Zed-${RELEASE_TAG#v}-linux-x86_64.tar.gz"
+          mv artifacts/zed-windows-x86_64/Zed-x86_64.exe "Zed-${RELEASE_TAG#v}-windows-x86_64-setup.exe"
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            "Zed-${RELEASE_TAG#v}-linux-x86_64.tar.gz" \
+            "Zed-${RELEASE_TAG#v}-windows-x86_64-setup.exe"
