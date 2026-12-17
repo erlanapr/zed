@@ -79,6 +79,7 @@ const LINE_WIDTH: Pixels = px(2.0);
 const RESIZE_HANDLE_WIDTH: f32 = 8.0;
 const COPIED_STATE_DURATION: Duration = Duration::from_secs(2);
 const COMMIT_TAG_LIST_WIDTH_IN_REMS: Rems = rems(10.);
+const BRANCH_FILTER_WIDTH_IN_REMS: Rems = rems(20.);
 const TREE_INDENT: f32 = 20.0;
 const TABLE_COLUMN_COUNT: usize = 4;
 const REFS_COLUMN_INDEX: usize = 0;
@@ -254,6 +255,194 @@ impl PickerDelegate for CommitTagPickerDelegate {
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)
                 .child(Label::new(self.tag_names.get(ix)?.clone())),
+        )
+    }
+}
+
+struct BranchFilterPicker {
+    picker: Entity<Picker<BranchFilterPickerDelegate>>,
+}
+
+impl BranchFilterPicker {
+    fn new(
+        graph: WeakEntity<GitGraph>,
+        branches: Vec<SharedString>,
+        selected_branches: Vec<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut delegate = BranchFilterPickerDelegate {
+            picker: cx.entity().downgrade(),
+            graph,
+            branches,
+            selected_branches,
+            entries: Vec::new(),
+            selected_index: 0,
+        };
+        delegate.filter_entries("");
+        let picker = cx.new(|cx| {
+            Picker::uniform_list(delegate, window, cx).initial_width(BRANCH_FILTER_WIDTH_IN_REMS)
+        });
+        Self { picker }
+    }
+}
+
+impl EventEmitter<DismissEvent> for BranchFilterPicker {}
+
+impl Focusable for BranchFilterPicker {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.picker.focus_handle(cx)
+    }
+}
+
+impl Render for BranchFilterPicker {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex().child(self.picker.clone())
+    }
+}
+
+enum BranchFilterEntry {
+    ShowAll,
+    Branch(usize),
+}
+
+struct BranchFilterPickerDelegate {
+    picker: WeakEntity<BranchFilterPicker>,
+    graph: WeakEntity<GitGraph>,
+    branches: Vec<SharedString>,
+    selected_branches: Vec<SharedString>,
+    entries: Vec<BranchFilterEntry>,
+    selected_index: usize,
+}
+
+impl BranchFilterPickerDelegate {
+    fn filter_entries(&mut self, query: &str) {
+        let query = query.trim().to_lowercase();
+        self.entries.clear();
+        if query.is_empty() {
+            self.entries.push(BranchFilterEntry::ShowAll);
+        }
+        self.entries.extend(
+            self.branches
+                .iter()
+                .enumerate()
+                .filter(|(_, branch)| branch.to_lowercase().contains(&query))
+                .map(|(index, _)| BranchFilterEntry::Branch(index)),
+        );
+        self.selected_index = 0;
+    }
+}
+
+impl PickerDelegate for BranchFilterPickerDelegate {
+    type ListItem = ListItem;
+
+    fn name() -> &'static str {
+        "git-graph-branch-filter"
+    }
+
+    fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
+        "Filter branches…".into()
+    }
+
+    fn match_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    fn set_selected_index(
+        &mut self,
+        ix: usize,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) {
+        self.selected_index = ix;
+    }
+
+    fn update_matches(
+        &mut self,
+        query: String,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) -> Task<()> {
+        self.filter_entries(&query);
+        Task::ready(())
+    }
+
+    fn confirm(&mut self, _secondary: bool, _window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let log_source = match self.entries.get(self.selected_index) {
+            Some(BranchFilterEntry::ShowAll) => {
+                self.selected_branches.clear();
+                LogSource::All
+            }
+            Some(BranchFilterEntry::Branch(index)) => {
+                let Some(branch) = self.branches.get(*index).cloned() else {
+                    return;
+                };
+                match self
+                    .selected_branches
+                    .iter()
+                    .position(|selected| *selected == branch)
+                {
+                    Some(position) => {
+                        self.selected_branches.remove(position);
+                    }
+                    None => self.selected_branches.push(branch),
+                }
+                if self.selected_branches.is_empty() {
+                    LogSource::All
+                } else {
+                    LogSource::Branches(self.selected_branches.clone())
+                }
+            }
+            None => return,
+        };
+        self.graph
+            .update(cx, |graph, cx| graph.set_log_source(log_source, cx))
+            .log_err();
+        cx.notify();
+    }
+
+    fn dismissed(&mut self, _window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        self.picker
+            .update(cx, |_this, cx| cx.emit(DismissEvent))
+            .ok();
+    }
+
+    fn render_match(
+        &self,
+        ix: usize,
+        selected: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Picker<Self>>,
+    ) -> Option<Self::ListItem> {
+        let (label, is_checked) = match self.entries.get(ix)? {
+            BranchFilterEntry::ShowAll => {
+                (SharedString::from("Show All"), self.selected_branches.is_empty())
+            }
+            BranchFilterEntry::Branch(index) => {
+                let branch = self.branches.get(*index)?.clone();
+                let is_checked = self.selected_branches.contains(&branch);
+                (branch, is_checked)
+            }
+        };
+        Some(
+            ListItem::new(ix)
+                .inset(true)
+                .spacing(ListItemSpacing::Sparse)
+                .toggle_state(selected)
+                .start_slot(
+                    Icon::new(IconName::Check)
+                        .size(IconSize::Small)
+                        .color(if is_checked {
+                            Color::Accent
+                        } else {
+                            Color::Custom(gpui::transparent_black())
+                        }),
+                )
+                .child(Label::new(label).truncate()),
         )
     }
 }
@@ -2828,20 +3017,23 @@ impl GitGraph {
         }
     }
 
-    fn toggle_branch_filter(&mut self, branch: SharedString, cx: &mut Context<Self>) {
-        let mut branches = self.branch_filter();
-        match branches.iter().position(|selected| *selected == branch) {
-            Some(position) => {
-                branches.remove(position);
-            }
-            None => branches.push(branch),
-        }
-        let log_source = if branches.is_empty() {
-            LogSource::All
-        } else {
-            LogSource::Branches(branches)
-        };
-        self.set_log_source(log_source, cx);
+    fn filterable_branch_names(&self, cx: &App) -> Vec<SharedString> {
+        let mut branches = self
+            .get_repository(cx)
+            .map(|repository| repository.read(cx).branch_list.to_vec())
+            .unwrap_or_default();
+        branches.retain(|branch| !branch.name().ends_with("/HEAD"));
+        branches.sort_by(|left, right| {
+            right
+                .is_head
+                .cmp(&left.is_head)
+                .then(left.is_remote().cmp(&right.is_remote()))
+                .then_with(|| left.name().cmp(right.name()))
+        });
+        branches
+            .iter()
+            .map(|branch| SharedString::from(branch.name().to_string()))
+            .collect()
     }
 
     fn render_branch_filter(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2863,64 +3055,13 @@ impl GitGraph {
             )
             .anchor(gpui::Anchor::TopLeft)
             .menu(move |window, cx| {
+                let graph_entity = graph.upgrade()?;
+                let graph_ref = graph_entity.read(cx);
+                let branches = graph_ref.filterable_branch_names(cx);
+                let selected_branches = graph_ref.branch_filter();
                 let graph = graph.clone();
-                Some(ContextMenu::build_persistent(window, cx, move |menu, _window, cx| {
-                    let Some(graph_entity) = graph.upgrade() else {
-                        return menu;
-                    };
-                    let graph_ref = graph_entity.read(cx);
-                    let selected_branches = graph_ref.branch_filter();
-                    let mut branches = graph_ref
-                        .get_repository(cx)
-                        .map(|repository| repository.read(cx).branch_list.to_vec())
-                        .unwrap_or_default();
-                    branches.retain(|branch| !branch.name().ends_with("/HEAD"));
-                    branches.sort_by(|left, right| {
-                        right
-                            .is_head
-                            .cmp(&left.is_head)
-                            .then(left.is_remote().cmp(&right.is_remote()))
-                            .then_with(|| left.name().cmp(right.name()))
-                    });
-
-                    let mut menu = menu.keep_open_on_confirm(true).toggleable_entry(
-                        "Show All",
-                        selected_branches.is_empty(),
-                        IconPosition::Start,
-                        None,
-                        {
-                            let graph = graph.clone();
-                            move |_window, cx| {
-                                graph
-                                    .update(cx, |graph, cx| {
-                                        graph.set_log_source(LogSource::All, cx)
-                                    })
-                                    .log_err();
-                            }
-                        },
-                    );
-                    if !branches.is_empty() {
-                        menu = menu.separator();
-                    }
-                    for branch in branches {
-                        let branch_name: SharedString = branch.name().to_string().into();
-                        let is_selected = selected_branches.contains(&branch_name);
-                        let graph = graph.clone();
-                        menu = menu.toggleable_entry(
-                            branch_name.clone(),
-                            is_selected,
-                            IconPosition::Start,
-                            None,
-                            move |_window, cx| {
-                                graph
-                                    .update(cx, |graph, cx| {
-                                        graph.toggle_branch_filter(branch_name.clone(), cx)
-                                    })
-                                    .log_err();
-                            },
-                        );
-                    }
-                    menu
+                Some(cx.new(|cx| {
+                    BranchFilterPicker::new(graph, branches, selected_branches, window, cx)
                 }))
             })
             .into_any_element()
