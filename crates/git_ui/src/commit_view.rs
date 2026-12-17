@@ -90,6 +90,9 @@ pub struct CommitView {
     is_shallow_boundary: bool,
     file_filter: Option<RepoPath>,
     reveal_file: Option<RepoPath>,
+    /// Diffs two arbitrary commits rather than a single commit against its parent, so the
+    /// commit details are synthetic and remote-permalink/git-graph actions don't apply.
+    is_range_compare: bool,
     _load_diff_task: Task<Result<()>>,
 }
 
@@ -219,6 +222,97 @@ impl CommitView {
         &self.repository
     }
 
+    /// Opens a diff between two arbitrary commits (`base..target`) rather than a single
+    /// commit against its parent, reusing the same file-tree/diff-pane rendering.
+    pub fn open_compare(
+        base_sha: String,
+        target_sha: String,
+        repo: WeakEntity<Repository>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let commit_diff = repo
+            .update(cx, |repo, _| {
+                repo.load_commit_range_diff(base_sha.clone(), target_sha.clone())
+            })
+            .ok();
+
+        let short_base = base_sha.get(0..git::SHORT_SHA_LENGTH).unwrap_or(&base_sha);
+        let short_target = target_sha
+            .get(0..git::SHORT_SHA_LENGTH)
+            .unwrap_or(&target_sha);
+        let compare_label = format!("{short_base}..{short_target}");
+        let commit_details = CommitDetails {
+            sha: compare_label.clone().into(),
+            message: format!("Comparing {compare_label}").into(),
+            commit_timestamp: 0,
+            author_email: "".into(),
+            author_name: "".into(),
+        };
+
+        window
+            .spawn(cx, async move |cx| {
+                let commit_diff = commit_diff?.await.log_err()?.log_err()?;
+
+                let repo = repo.upgrade()?;
+
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        let project = workspace.project();
+                        let workspace_entity = cx.entity();
+                        let commit_view = cx.new(|cx| {
+                            CommitView::new(
+                                commit_details,
+                                commit_diff,
+                                repo,
+                                project.clone(),
+                                workspace_entity,
+                                CommitViewOptions::default(),
+                                true,
+                                window,
+                                cx,
+                            )
+                        });
+
+                        let pane = workspace.active_pane();
+                        pane.update(cx, |pane, cx| {
+                            let ix = pane.items().position(|item| {
+                                let commit_view = item.downcast::<CommitView>();
+                                commit_view.is_some_and(|view| {
+                                    let view = view.read(cx);
+                                    view.is_range_compare && view.commit.sha == compare_label
+                                })
+                            });
+                            if let Some(ix) = ix {
+                                let existing = pane
+                                    .items()
+                                    .filter_map(|item| item.downcast::<CommitView>())
+                                    .find(|view| {
+                                        let view = view.read(cx);
+                                        view.is_range_compare && view.commit.sha == compare_label
+                                    })
+                                    .unwrap();
+
+                                pane.remove_item(existing.item_id(), false, false, window, cx);
+                                pane.add_item(
+                                    Box::new(commit_view),
+                                    true,
+                                    true,
+                                    Some(ix),
+                                    window,
+                                    cx,
+                                );
+                            } else {
+                                pane.add_item(Box::new(commit_view), true, true, None, window, cx);
+                            }
+                        })
+                    })
+                    .log_err()
+            })
+            .detach();
+    }
+
     fn open_with_options(
         commit_sha: String,
         repo: WeakEntity<Repository>,
@@ -264,6 +358,7 @@ impl CommitView {
                                 project.clone(),
                                 workspace_entity,
                                 options,
+                                false,
                                 window,
                                 cx,
                             )
@@ -309,6 +404,7 @@ impl CommitView {
         project: Entity<Project>,
         workspace: Entity<Workspace>,
         options: CommitViewOptions,
+        is_range_compare: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -464,6 +560,7 @@ impl CommitView {
             is_shallow_boundary,
             file_filter,
             reveal_file,
+            is_range_compare,
             _load_diff_task: load_diff_task,
         }
     }
@@ -1522,6 +1619,7 @@ impl Item for CommitView {
                 is_shallow_boundary: self.is_shallow_boundary,
                 file_filter: self.file_filter.clone(),
                 reveal_file: self.reveal_file.clone(),
+                is_range_compare: self.is_range_compare,
                 _load_diff_task: Task::ready(Ok(())),
             }
         })))
@@ -1568,6 +1666,7 @@ impl Render for CommitViewToolbar {
 
         let commit_view_ref = commit_view.read(cx);
         let is_stash = commit_view_ref.stash.is_some();
+        let is_range_compare = commit_view_ref.is_range_compare;
 
         let (additions, deletions) = commit_view_ref.calculate_changed_lines(cx);
 
@@ -1620,7 +1719,7 @@ impl Render for CommitViewToolbar {
                         );
                     }),
             )
-            .when(!is_stash, |this| {
+            .when(!is_stash && !is_range_compare, |this| {
                 this.child(
                     IconButton::new("show-in-git-graph", IconName::GitGraph)
                         .icon_size(IconSize::Small)
@@ -1754,6 +1853,7 @@ mod tests {
                         file_filter,
                         ..Default::default()
                     },
+                    false,
                     window,
                     cx,
                 )
@@ -2039,6 +2139,7 @@ mod tests {
                     project,
                     workspace_entity,
                     options,
+                    false,
                     window,
                     cx,
                 )
@@ -2198,6 +2299,7 @@ mod tests {
                     project,
                     workspace_entity,
                     options,
+                    false,
                     window,
                     cx,
                 )

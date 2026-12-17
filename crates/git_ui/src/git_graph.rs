@@ -21,7 +21,7 @@ use git::{
 use gpui::{
     Action, Anchor, AnyElement, App, AvailableSpace, Bounds, ClickEvent, ClipboardItem,
     DefiniteLength, DevicePixels, DismissEvent, Div, DragMoveEvent, ElementId, Empty, Entity,
-    EventEmitter, FocusHandle, Focusable, Hsla, MouseButton, MouseDownEvent, PathBuilder, Pixels,
+    EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, MouseButton, MouseDownEvent, PathBuilder, Pixels,
     Point, ScrollEvent, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, Task,
     TextStyleRefinement, UniformListScrollHandle, WeakEntity, Window, actions, anchored,
     container_query, deferred, point, prelude::*, px, uniform_list,
@@ -57,6 +57,7 @@ use theme::AccentColors;
 use time::{OffsetDateTime, UtcOffset, format_description::BorrowedFormatItem};
 use ui::{
     Chip, ColumnWidthConfig, CommonAnimationExt as _, ContextMenu, ContextMenuEntry, DiffStat,
+    PopoverMenu,
     Disclosure, Divider, HeaderResizeInfo, HighlightedLabel, IndentGuideColors, ListItem,
     ListItemSpacing, RedistributableColumnsState, ScrollableHandle, Table, TableInteractionState,
     TableRenderContext, TableResizeBehavior, Tooltip, WithScrollbar, bind_redistributable_columns,
@@ -1389,6 +1390,7 @@ fn draw_commit_circle(
     center_y: Pixels,
     color: Hsla,
     background: Hsla,
+    is_head: bool,
     window: &mut Window,
 ) {
     // Halo: clears space around the node so crossing lines don't touch it.
@@ -1400,17 +1402,17 @@ fn draw_commit_circle(
         window,
     );
 
-    // Outer ring in the branch color.
     fill_circle(center_x, center_y, COMMIT_CIRCLE_RADIUS, color, window);
 
-    // Inner fill makes the node read as a ring rather than a solid dot.
-    fill_circle(
-        center_x,
-        center_y,
-        (COMMIT_CIRCLE_RADIUS - COMMIT_CIRCLE_STROKE_WIDTH).max(px(0.)),
-        background,
-        window,
-    );
+    if is_head {
+        fill_circle(
+            center_x,
+            center_y,
+            (COMMIT_CIRCLE_RADIUS - COMMIT_CIRCLE_STROKE_WIDTH).max(px(0.)),
+            background,
+            window,
+        );
+    }
 }
 
 fn compute_diff_stats(diff: &CommitDiff) -> (usize, usize) {
@@ -1455,7 +1457,7 @@ impl RefMenuEntry {
             });
         }
 
-        menu = menu.separator().header("Custom Commands");
+        menu = menu.separator();
 
         if self.git_tasks.is_empty() {
             return menu.item(
@@ -1531,6 +1533,8 @@ pub struct GitGraph {
     changed_files_expanded_dirs: HashMap<RepoPath, bool>,
     pending_select_sha: Option<Oid>,
     nav_history: Option<ItemNavHistory>,
+    /// The commit cmd/ctrl-clicked first, waiting for a second cmd/ctrl-click to compare against.
+    compare_anchor: Option<Oid>,
 }
 
 impl GitGraph {
@@ -1757,7 +1761,7 @@ impl GitGraph {
                 )
             })
         };
-        let column_visibility = TableRow::from_element(
+        let mut column_visibility = TableRow::from_element(
             false,
             if matches!(log_source, LogSource::Path(_)) {
                 TABLE_COLUMN_COUNT
@@ -1765,6 +1769,13 @@ impl GitGraph {
                 GRAPH_LAYOUT_TABLE_OFFSET + TABLE_COLUMN_COUNT
             },
         );
+        if !matches!(log_source, LogSource::Path(_))
+            && let Some(is_refs_hidden) = column_visibility
+                .as_mut_slice()
+                .get_mut(REFS_COLUMN_INDEX)
+        {
+            *is_refs_hidden = true;
+        }
         let mut row_height = Self::row_height(window, cx);
         let mut was_date_style = GitGraphSettings::get_global(cx).date_style;
         let mut was_date_format = ProjectSettings::get_global(cx).git.date_format.clone();
@@ -1828,6 +1839,7 @@ impl GitGraph {
             changed_files_expanded_dirs: HashMap::default(),
             pending_select_sha: None,
             nav_history: None,
+            compare_anchor: None,
         };
 
         this.fetch_initial_graph_data(cx);
@@ -1947,6 +1959,22 @@ impl GitGraph {
 
     /// Checks whether a ref name from git's `%D` decoration
     ///  format refers to the currently checked-out branch.
+    fn head_sha(&self, cx: &App) -> Option<Oid> {
+        let repository = self.get_repository(cx)?;
+        let head_commit = repository.read(cx).head_commit.as_ref()?;
+        head_commit.sha.parse().ok()
+    }
+
+    fn head_branch_name(&self, cx: &App) -> Option<SharedString> {
+        self.get_repository(cx).and_then(|repository| {
+            repository
+                .read(cx)
+                .branch
+                .as_ref()
+                .map(|branch| SharedString::from(branch.name().to_string()))
+        })
+    }
+
     fn is_head_ref(ref_name: &str, head_branch_name: &Option<SharedString>) -> bool {
         head_branch_name.as_ref().is_some_and(|head| {
             ref_name == head.as_ref() || ref_name.strip_prefix("HEAD -> ") == Some(head.as_ref())
@@ -2202,6 +2230,11 @@ impl GitGraph {
         let repository = self.get_repository(cx);
 
         let row_height = Self::row_height(window, cx);
+        let head_sha = self.head_sha(cx);
+        let head_branch_name = self.head_branch_name(cx);
+        let show_inline_refs = !self.is_path_history() && !self.is_refs_column_visible();
+        let accent_colors = cx.theme().accents().clone();
+        let background = cx.theme().colors().editor_background;
 
         let remote = repository.as_ref().and_then(|repository| {
             let remote_url = repository.read(cx).default_remote_url()?;
@@ -2268,6 +2301,7 @@ impl GitGraph {
                 }
 
                 let is_selected = self.selected_entry_idx == Some(idx);
+                let is_head = head_sha == Some(commit.data.sha);
                 let is_matched = self.search_state.matches.contains(&commit.data.sha);
                 let column_label = |label: SharedString| {
                     Label::new(label)
@@ -2307,18 +2341,54 @@ impl GitGraph {
                         })
                         .unwrap_or_default();
                     HighlightedLabel::from_ranges(subject, highlight_ranges)
-                        .when(!is_selected, |c| c.color(Color::Muted))
+                        .when(!is_selected && !is_head, |c| c.color(Color::Muted))
+                        .when(is_head, |c| c.weight(FontWeight::BOLD))
                         .truncate()
                         .into_any_element()
                 } else {
-                    column_label(subject)
+                    Label::new(subject)
+                        .when(!is_selected && !is_head, |c| c.color(Color::Muted))
+                        .when(is_head, |c| c.weight(FontWeight::BOLD))
+                        .truncate()
+                        .into_any_element()
+                };
+
+                let inline_ref_chips = if show_inline_refs {
+                    let accent_color = accent_colors.color_for_index(commit.color_idx as u32);
+                    let mut ref_names = commit.data.ref_names.clone();
+                    Self::prioritize_head_ref(&mut ref_names, &head_branch_name);
+                    ref_names
+                        .into_iter()
+                        .map(|name| {
+                            let is_head_ref = Self::is_head_ref(&name, &head_branch_name);
+                            div()
+                                .flex_none()
+                                .child(self.render_ref_chip(
+                                    name,
+                                    accent_color,
+                                    is_head_ref,
+                                    idx,
+                                    background,
+                                    cx,
+                                ))
+                                .into_any_element()
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
                 };
 
                 vec![
                     div()
                         .id(ElementId::NamedInteger("commit-subject".into(), idx as u64))
                         .overflow_hidden()
-                        .child(h_flex().gap_2().overflow_hidden().child(subject_label))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .overflow_hidden()
+                                .children(inline_ref_chips)
+                                .child(div().min_w_0().child(subject_label)),
+                        )
                         .into_any_element(),
                     column_label(formatted_time.into()),
                     {
@@ -2343,6 +2413,7 @@ impl GitGraph {
 
     fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
         self.clear_selection();
+        self.compare_anchor = None;
         cx.emit(ItemEvent::Edit);
         cx.notify();
     }
@@ -2438,6 +2509,41 @@ impl GitGraph {
             self.search_state.state = QueryState::Empty;
             cx.notify();
             return;
+        }
+
+        // Branch/tag refs are already loaded into `graph_data` for rendering the ref
+        // pills, so matching them against the query is a synchronous client-side pass
+        // rather than a second round-trip through `git log`.
+        let case_sensitive = self.search_state.case_sensitive;
+        let query_str = query.as_str();
+        let lowercase_query = query_str.to_lowercase();
+        let ref_matches: Vec<Oid> = self
+            .graph_data
+            .commits
+            .iter()
+            .filter(|commit| {
+                commit
+                    .data
+                    .tag_names()
+                    .into_iter()
+                    .chain(commit.data.branch_names())
+                    .any(|name| {
+                        if case_sensitive {
+                            name.contains(query_str)
+                        } else {
+                            name.to_lowercase().contains(&lowercase_query)
+                        }
+                    })
+            })
+            .map(|commit| commit.data.sha)
+            .collect();
+
+        if !ref_matches.is_empty() {
+            if self.search_state.selected_index.is_none() {
+                self.search_state.selected_index = Some(0);
+                self.select_commit_by_sha(ref_matches[0], cx);
+            }
+            self.search_state.matches.extend(ref_matches);
         }
 
         let (request_tx, request_rx) = async_channel::unbounded::<Oid>();
@@ -2707,6 +2813,119 @@ impl GitGraph {
         self.select_commit_by_sha(oid, cx);
     }
 
+    fn branch_filter(&self) -> Vec<SharedString> {
+        match &self.log_source {
+            LogSource::Branches(branches) => branches.clone(),
+            LogSource::Branch(branch) => vec![branch.clone()],
+            LogSource::All | LogSource::Sha(_) | LogSource::Path(_) => Vec::new(),
+        }
+    }
+
+    fn set_log_source(&mut self, log_source: LogSource, cx: &mut Context<Self>) {
+        if log_source != self.log_source {
+            self.log_source = log_source;
+            self.invalidate_state(cx);
+        }
+    }
+
+    fn toggle_branch_filter(&mut self, branch: SharedString, cx: &mut Context<Self>) {
+        let mut branches = self.branch_filter();
+        match branches.iter().position(|selected| *selected == branch) {
+            Some(position) => {
+                branches.remove(position);
+            }
+            None => branches.push(branch),
+        }
+        let log_source = if branches.is_empty() {
+            LogSource::All
+        } else {
+            LogSource::Branches(branches)
+        };
+        self.set_log_source(log_source, cx);
+    }
+
+    fn render_branch_filter(&self, cx: &mut Context<Self>) -> AnyElement {
+        let selected_branches = self.branch_filter();
+        let label: SharedString = match selected_branches.as_slice() {
+            [] => "All Branches".into(),
+            [branch] => branch.clone(),
+            branches => format!("{} Branches", branches.len()).into(),
+        };
+        let graph = cx.entity().downgrade();
+
+        PopoverMenu::new("git-graph-branch-filter")
+            .trigger_with_tooltip(
+                Button::new("git-graph-branch-filter-trigger", label)
+                    .start_icon(Icon::new(IconName::GitBranch).size(IconSize::Small))
+                    .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall))
+                    .label_size(LabelSize::Small),
+                Tooltip::text("Filter Branches"),
+            )
+            .anchor(gpui::Anchor::TopLeft)
+            .menu(move |window, cx| {
+                let graph = graph.clone();
+                Some(ContextMenu::build_persistent(window, cx, move |menu, _window, cx| {
+                    let Some(graph_entity) = graph.upgrade() else {
+                        return menu;
+                    };
+                    let graph_ref = graph_entity.read(cx);
+                    let selected_branches = graph_ref.branch_filter();
+                    let mut branches = graph_ref
+                        .get_repository(cx)
+                        .map(|repository| repository.read(cx).branch_list.to_vec())
+                        .unwrap_or_default();
+                    branches.retain(|branch| !branch.name().ends_with("/HEAD"));
+                    branches.sort_by(|left, right| {
+                        right
+                            .is_head
+                            .cmp(&left.is_head)
+                            .then(left.is_remote().cmp(&right.is_remote()))
+                            .then_with(|| left.name().cmp(right.name()))
+                    });
+
+                    let mut menu = menu.keep_open_on_confirm(true).toggleable_entry(
+                        "Show All",
+                        selected_branches.is_empty(),
+                        IconPosition::Start,
+                        None,
+                        {
+                            let graph = graph.clone();
+                            move |_window, cx| {
+                                graph
+                                    .update(cx, |graph, cx| {
+                                        graph.set_log_source(LogSource::All, cx)
+                                    })
+                                    .log_err();
+                            }
+                        },
+                    );
+                    if !branches.is_empty() {
+                        menu = menu.separator();
+                    }
+                    for branch in branches {
+                        let branch_name: SharedString = branch.name().to_string().into();
+                        let is_selected = selected_branches.contains(&branch_name);
+                        let graph = graph.clone();
+                        menu = menu.toggleable_entry(
+                            branch_name.clone(),
+                            is_selected,
+                            IconPosition::Start,
+                            None,
+                            move |_window, cx| {
+                                graph
+                                    .update(cx, |graph, cx| {
+                                        graph.toggle_branch_filter(branch_name.clone(), cx)
+                                    })
+                                    .log_err();
+                            },
+                        );
+                    }
+                    menu
+                }))
+            })
+            .into_any_element()
+    }
+
     pub fn set_repo_id(&mut self, repo_id: RepositoryId, cx: &mut Context<Self>) {
         if repo_id != self.repo_id
             && self
@@ -2951,12 +3170,18 @@ impl GitGraph {
         let Some(commit) = self.graph_data.commits.get(index) else {
             return;
         };
+        let compare_base = self
+            .selected_entry_idx
+            .filter(|&selected_idx| selected_idx != index)
+            .and_then(|selected_idx| self.graph_data.commits.get(selected_idx))
+            .map(|selected_commit| selected_commit.data.sha);
         let repository = self
             .get_repository(cx)
             .map(|repository| repository.downgrade());
         let context_menu = commit_context_menu(
             CommitContextMenuData {
                 sha: commit.data.sha,
+                compare_base,
                 tag_names: commit
                     .data
                     .tag_names()
@@ -3069,6 +3294,11 @@ impl GitGraph {
     }
 
     fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let branch_filter = if self.is_path_history() {
+            None
+        } else {
+            Some(self.render_branch_filter(cx))
+        };
         let color = cx.theme().colors();
         let query_focus_handle = self
             .search_state
@@ -3087,6 +3317,7 @@ impl GitGraph {
             .gap_1p5()
             .border_b_1()
             .border_color(color.border_variant)
+            .children(branch_filter)
             .child(
                 h_flex()
                     .h_8()
@@ -3807,6 +4038,7 @@ impl GitGraph {
             self.focus_handle.is_focused(window) || table_state.focus_handle.is_focused(window);
         let graph_canvas_bounds = self.graph_canvas_bounds.clone();
         let paint_ref_connectors = self.is_refs_column_visible();
+        let head_sha = self.head_sha(cx);
 
         gpui::canvas(
             move |_bounds, _window, _cx| {},
@@ -3890,6 +4122,7 @@ impl GitGraph {
                             row_y_center,
                             row_color,
                             node_background,
+                            head_sha == Some(row.data.sha),
                             window,
                         );
                     }
@@ -3917,8 +4150,8 @@ impl GitGraph {
                         builder.move_to(point(line_x, from_y));
 
                         let segments = &line.segments[start_segment_idx..];
-                        let desired_curve_height = row_height / 3.0;
-                        let desired_curve_width = LANE_WIDTH / 3.0;
+                        let desired_curve_height = row_height;
+                        let desired_curve_width = LANE_WIDTH;
 
                         for (segment_idx, segment) in segments.iter().enumerate() {
                             let is_last = segment_idx + 1 == segments.len();
@@ -4091,12 +4324,7 @@ impl GitGraph {
         let viewport_range = first_visible_row.min(loaded_commit_count.saturating_sub(1))
             ..last_visible_row.min(loaded_commit_count);
 
-        let head_branch_name: Option<SharedString> = self.get_repository(cx).and_then(|repo| {
-            repo.read(cx)
-                .branch
-                .as_ref()
-                .map(|branch| SharedString::from(branch.name().to_string()))
-        });
+        let head_branch_name = self.head_branch_name(cx);
 
         let show_connector = self.is_graph_column_visible();
         let theme = cx.theme();
@@ -4273,11 +4501,71 @@ impl GitGraph {
             focus_handle.focus(window, cx);
         }
 
+        if event.modifiers().secondary(cx) {
+            self.handle_compare_click(entry_idx, window, cx);
+            return;
+        }
+
+        if self.compare_anchor.take().is_some() {
+            cx.notify();
+        }
+
         self.select_entry(entry_idx, scroll_strategy, cx);
 
         if event.click_count() >= 2 {
             self.open_commit_view(entry_idx, window, cx);
         }
+    }
+
+    /// Cmd/ctrl-click a commit to anchor a comparison, then cmd/ctrl-click a second, different
+    /// commit to open a diff between them. Cmd/ctrl-clicking the anchor again clears it.
+    fn handle_compare_click(
+        &mut self,
+        entry_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(commit) = self.graph_data.commits.get(entry_idx) else {
+            return;
+        };
+        let clicked_sha = commit.data.sha;
+
+        match self.compare_anchor {
+            Some(anchor_sha) if anchor_sha == clicked_sha => {
+                self.compare_anchor = None;
+                cx.notify();
+            }
+            Some(anchor_sha) => {
+                self.compare_anchor = None;
+                cx.notify();
+                self.open_compare_view(anchor_sha, clicked_sha, window, cx);
+            }
+            None => {
+                self.compare_anchor = Some(clicked_sha);
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_compare_view(
+        &mut self,
+        base: Oid,
+        target: Oid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+
+        CommitView::open_compare(
+            base.to_string(),
+            target.to_string(),
+            repository.downgrade(),
+            self.workspace.clone(),
+            window,
+            cx,
+        );
     }
 
     fn handle_graph_click(
@@ -4298,6 +4586,9 @@ impl GitGraph {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.compare_anchor.take().is_some() {
+            cx.notify();
+        }
         self.deploy_entry_context_menu(event.position, entry_idx, None, window, cx);
         cx.stop_propagation();
     }
@@ -4682,6 +4973,12 @@ impl Render for GitGraph {
                                 .context_menu
                                 .as_ref()
                                 .and_then(|menu| menu.target_entry_index);
+                            let compare_anchor_idx = self.compare_anchor.and_then(|anchor_sha| {
+                                self.graph_data
+                                    .commits
+                                    .iter()
+                                    .position(|commit| commit.data.sha == anchor_sha)
+                            });
                             let weak_self = cx.weak_entity();
                             let focus_handle = self.focus_handle.clone();
                             let table_focus_handle =
@@ -4708,6 +5005,7 @@ impl Render for GitGraph {
                                     let is_hovered = hovered_entry_idx == Some(index);
                                     let is_context_menu_target =
                                         context_menu_target_index == Some(index);
+                                    let is_compare_anchor = compare_anchor_idx == Some(index);
                                     let table_focus_handle = table_focus_handle.clone();
                                     let is_focused = focus_handle.is_focused(window)
                                         || table_focus_handle.is_focused(window);
@@ -4721,6 +5019,7 @@ impl Render for GitGraph {
                                     } else {
                                         cx.theme().colors().element_hover
                                     };
+                                    let compare_anchor_border = cx.theme().colors().border_selected;
 
                                     row.h(row_height)
                                         .cursor_pointer()
@@ -4731,6 +5030,9 @@ impl Render for GitGraph {
                                             is_hovered && !is_selected && !is_context_menu_target,
                                             |row| row.bg(hover_bg),
                                         )
+                                        .when(is_compare_anchor, |row| {
+                                            row.border_1().border_color(compare_anchor_border)
+                                        })
                                         .on_hover(move |&is_hovered, _, cx| {
                                             weak_for_hover
                                                 .update(cx, |this, cx| {
@@ -5261,6 +5563,7 @@ mod persistence {
     pub const LOG_SOURCE_BRANCH: i32 = 1;
     pub const LOG_SOURCE_SHA: i32 = 2;
     pub const LOG_SOURCE_PATH: i32 = 3;
+    pub const LOG_SOURCE_BRANCHES: i32 = 4;
 
     pub const LOG_ORDER_DATE: i32 = 0;
     pub const LOG_ORDER_TOPO: i32 = 1;
@@ -5271,6 +5574,7 @@ mod persistence {
         match log_source {
             LogSource::All => LOG_SOURCE_ALL,
             LogSource::Branch(_) => LOG_SOURCE_BRANCH,
+            LogSource::Branches(_) => LOG_SOURCE_BRANCHES,
             LogSource::Sha(_) => LOG_SOURCE_SHA,
             LogSource::Path(_) => LOG_SOURCE_PATH,
         }
@@ -5280,6 +5584,13 @@ mod persistence {
         match log_source {
             LogSource::All => None,
             LogSource::Branch(branch) => Some(branch.to_string()),
+            LogSource::Branches(branches) => Some(
+                branches
+                    .iter()
+                    .map(|branch| branch.as_ref())
+                    .collect::<Vec<&str>>()
+                    .join("\n"),
+            ),
             LogSource::Sha(oid) => Some(oid.to_string()),
             LogSource::Path(path) => Some(path.as_unix_str().to_string()),
         }
@@ -5301,6 +5612,18 @@ mod persistence {
                 .log_source_value
                 .as_ref()
                 .map(|v| LogSource::Branch(v.clone().into()))
+                .unwrap_or_default(),
+            Some(LOG_SOURCE_BRANCHES) => state
+                .log_source_value
+                .as_ref()
+                .map(|v| {
+                    LogSource::Branches(
+                        v.lines()
+                            .map(|branch| gpui::SharedString::from(branch.to_string()))
+                            .collect(),
+                    )
+                })
+                .filter(|source| !matches!(source, LogSource::Branches(branches) if branches.is_empty()))
                 .unwrap_or_default(),
             Some(LOG_SOURCE_SHA) => state
                 .log_source_value

@@ -7481,6 +7481,28 @@ impl Repository {
         })
     }
 
+    pub fn load_commit_range_diff(
+        &mut self,
+        base: String,
+        target: String,
+    ) -> oneshot::Receiver<Result<CommitDiff>> {
+        self.send_job(
+            "load_commit_range_diff",
+            None,
+            move |git_repo, cx| async move {
+                match git_repo {
+                    RepositoryState::Local(LocalRepositoryState { backend, .. }) => backend
+                        .load_commit_range_diff(base, target, cx)
+                        .await
+                        .map(decode_commit_diff),
+                    RepositoryState::Remote(_) => {
+                        anyhow::bail!("comparing commits is only supported locally")
+                    }
+                }
+            },
+        )
+    }
+
     pub fn file_history_changed_files(
         &mut self,
         paths: Vec<RepoPath>,
@@ -11615,6 +11637,11 @@ fn log_source_to_proto(log_source: &LogSource) -> proto::GitLogSource {
         source: Some(match log_source {
             LogSource::All => proto::git_log_source::Source::All(proto::GitLogSourceAll {}),
             LogSource::Branch(branch) => proto::git_log_source::Source::Branch(branch.to_string()),
+            LogSource::Branches(branches) => {
+                proto::git_log_source::Source::Branches(proto::GitLogSourceBranches {
+                    branches: branches.iter().map(ToString::to_string).collect(),
+                })
+            }
             LogSource::Sha(sha) => proto::git_log_source::Source::Sha(sha.to_string()),
             LogSource::Path(path) => {
                 proto::git_log_source::Source::Path(path.as_unix_str().to_owned())
@@ -11630,6 +11657,9 @@ fn log_source_from_proto(log_source: proto::GitLogSource) -> Result<LogSource> {
     {
         proto::git_log_source::Source::All(_) => Ok(LogSource::All),
         proto::git_log_source::Source::Branch(branch) => Ok(LogSource::Branch(branch.into())),
+        proto::git_log_source::Source::Branches(branches) => Ok(LogSource::Branches(
+            branches.branches.into_iter().map(Into::into).collect(),
+        )),
         proto::git_log_source::Source::Sha(sha) => Ok(LogSource::Sha(Oid::from_str(&sha)?)),
         proto::git_log_source::Source::Path(path) => {
             Ok(LogSource::Path(RepoPath::from_proto(&path)?))

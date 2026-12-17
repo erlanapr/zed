@@ -29,6 +29,7 @@ pub(crate) const CUSTOM_GIT_COMMANDS_DOCS_SLUG: &str = "tasks#custom-git-command
 pub(crate) struct CommitContextMenuData {
     pub(crate) sha: Oid,
     pub(crate) tag_names: Vec<SharedString>,
+    pub(crate) compare_base: Option<Oid>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,6 +51,7 @@ pub(crate) fn commit_context_menu(
 ) -> Entity<ContextMenu> {
     let sha = commit.sha;
     let sha_short = sha.display_short();
+    let compare_base = commit.compare_base;
     let git_tasks = git_context_menu_tasks(
         git_task_context(&repository, sha, ref_name.as_deref(), cx),
         &workspace,
@@ -83,6 +85,27 @@ pub(crate) fn commit_context_menu(
                         cx,
                     );
                 }
+            })
+            .when_some(compare_base, |menu, compare_base| {
+                let repository = repository.clone();
+                let workspace = workspace.clone();
+                menu.entry(
+                    format!("Compare with {}", compare_base.display_short()),
+                    None,
+                    move |window, cx| {
+                        let Some(repository) = repository.clone() else {
+                            return;
+                        };
+                        CommitView::open_compare(
+                            compare_base.to_string(),
+                            sha.to_string(),
+                            repository,
+                            workspace.clone(),
+                            window,
+                            cx,
+                        );
+                    },
+                )
             })
             .entry(
                 "Copy SHA",
@@ -161,7 +184,7 @@ pub(crate) fn commit_context_menu(
                 })
             })
             .map(|mut menu| {
-                menu = menu.separator().header("Custom Commands");
+                menu = menu.separator();
 
                 if git_tasks.is_empty() {
                     return menu.item(

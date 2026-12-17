@@ -1689,6 +1689,7 @@ mod view_commit_tests {
                 commit_context_menu::CommitContextMenuData {
                     sha: selected_commit,
                     tag_names: Vec::new(),
+                    compare_base: None,
                 },
                 commit_context_menu::CommitContextMenuSource::GitPanel,
                 None,
