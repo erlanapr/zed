@@ -23,6 +23,9 @@ jobs:
   bundle_linux_x86_64:
     runs-on: ubuntu-22.04
     timeout-minutes: 300
+    env:
+      CC: clang-18
+      CXX: clang++-18
     steps:
       - name: Free disk space
         run: |
@@ -72,6 +75,7 @@ jobs:
 
   upload_to_release:
     needs: [bundle_linux_x86_64, bundle_windows_x86_64]
+    if: ${{ !cancelled() && (needs.bundle_linux_x86_64.result == 'success' || needs.bundle_windows_x86_64.result == 'success') }}
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
@@ -81,8 +85,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mv artifacts/zed-linux-x86_64/zed-linux-x86_64.tar.gz "Zed-${RELEASE_TAG#v}-linux-x86_64.tar.gz"
-          mv artifacts/zed-windows-x86_64/Zed-x86_64.exe "Zed-${RELEASE_TAG#v}-windows-x86_64-setup.exe"
-          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-            "Zed-${RELEASE_TAG#v}-linux-x86_64.tar.gz" \
-            "Zed-${RELEASE_TAG#v}-windows-x86_64-setup.exe"
+          assets=()
+          if [ -f artifacts/zed-linux-x86_64/zed-linux-x86_64.tar.gz ]; then
+            mv artifacts/zed-linux-x86_64/zed-linux-x86_64.tar.gz "Zed-${RELEASE_TAG#v}-linux-x86_64.tar.gz"
+            assets+=("Zed-${RELEASE_TAG#v}-linux-x86_64.tar.gz")
+          fi
+          if [ -f artifacts/zed-windows-x86_64/Zed-x86_64.exe ]; then
+            mv artifacts/zed-windows-x86_64/Zed-x86_64.exe "Zed-${RELEASE_TAG#v}-windows-x86_64-setup.exe"
+            assets+=("Zed-${RELEASE_TAG#v}-windows-x86_64-setup.exe")
+          fi
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
