@@ -13,6 +13,7 @@ use gpui::{AnyElement, AnyView, Hsla, IntoElement, ParentElement, Styled};
 #[derive(IntoElement, RegisterComponent)]
 pub struct Chip {
     label: SharedString,
+    suffix: Option<SharedString>,
     label_color: Color,
     label_size: LabelSize,
     icon: Option<IconName>,
@@ -29,6 +30,7 @@ impl Chip {
     pub fn new(label: impl Into<SharedString>) -> Self {
         Self {
             label: label.into(),
+            suffix: None,
             label_color: Color::Default,
             label_size: LabelSize::XSmall,
             icon: None,
@@ -39,6 +41,11 @@ impl Chip {
             truncate: false,
             tooltip: None,
         }
+    }
+
+    pub fn suffix(mut self, suffix: impl Into<SharedString>) -> Self {
+        self.suffix = Some(suffix.into());
+        self
     }
 
     /// Sets the color of the label.
@@ -128,6 +135,23 @@ impl RenderOnce for Chip {
                     .buffer_font(cx)
                     .truncate(),
             )
+            .when_some(self.suffix, |this, suffix| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .ml_0p5()
+                        .pl_1()
+                        .border_l_1()
+                        .border_color(border_color)
+                        .child(
+                            Label::new(suffix)
+                                .size(self.label_size)
+                                .color(self.label_color)
+                                .buffer_font(cx)
+                                .italic(),
+                        ),
+                )
+            })
             .id(self.label.clone())
             .when_some(self.tooltip, |this, tooltip| this.tooltip(tooltip))
     }

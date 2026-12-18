@@ -12,7 +12,7 @@ use crate::{
     git_timestamp::format_git_timestamp,
     project_diff::ProjectDiff,
 };
-use collections::{BTreeMap, HashMap, IndexSet};
+use collections::{BTreeMap, HashMap, HashSet, IndexSet};
 use editor::Editor;
 use file_icons::FileIcons;
 use git::{
@@ -2346,8 +2346,74 @@ impl GitGraph {
         Some(SharedString::from(name.to_string()))
     }
 
-    fn ref_chip(name: SharedString, accent_color: Hsla, is_head: bool, background: Hsla) -> Chip {
+    fn remote_names(&self, cx: &App) -> HashSet<SharedString> {
+        self.get_repository(cx)
+            .map(|repository| {
+                repository
+                    .read(cx)
+                    .branch_list
+                    .iter()
+                    .filter_map(|branch| branch.remote_name())
+                    .map(|remote_name| SharedString::from(remote_name.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn merge_tracking_refs(
+        ref_names: Vec<SharedString>,
+        remote_names: &HashSet<SharedString>,
+    ) -> Vec<(SharedString, Option<SharedString>)> {
+        let remote_and_branch = |ref_name: &str| -> Option<(String, String)> {
+            let (remote, branch) = ref_name.split_once('/')?;
+            remote_names
+                .contains(remote)
+                .then(|| (remote.to_string(), branch.to_string()))
+        };
+        let local_branch_name =
+            |ref_name: &str| ref_name.strip_prefix("HEAD -> ").unwrap_or(ref_name).to_string();
+        let remote_refs = ref_names
+            .iter()
+            .filter_map(|ref_name| remote_and_branch(ref_name))
+            .collect::<Vec<_>>();
+        let local_branch_names = ref_names
+            .iter()
+            .filter(|ref_name| remote_and_branch(ref_name).is_none())
+            .map(|ref_name| local_branch_name(ref_name))
+            .collect::<HashSet<_>>();
+
+        ref_names
+            .into_iter()
+            .filter_map(|ref_name| {
+                if let Some((_, branch)) = remote_and_branch(&ref_name) {
+                    return (!local_branch_names.contains(&branch)).then_some((ref_name, None));
+                }
+                let branch = local_branch_name(&ref_name);
+                let tracking_remotes = remote_refs
+                    .iter()
+                    .filter(|(_, remote_branch)| *remote_branch == branch)
+                    .map(|(remote, _)| remote.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some((
+                    ref_name,
+                    (!tracking_remotes.is_empty()).then(|| tracking_remotes.into()),
+                ))
+            })
+            .collect()
+    }
+
+    fn ref_chip(
+        name: SharedString,
+        tracking_remotes: Option<SharedString>,
+        accent_color: Hsla,
+        is_head: bool,
+        background: Hsla,
+    ) -> Chip {
         Chip::new(name)
+            .when_some(tracking_remotes, |chip, tracking_remotes| {
+                chip.suffix(tracking_remotes)
+            })
             .label_size(LabelSize::Small)
             .truncate()
             .map(|chip| {
@@ -2397,12 +2463,14 @@ impl GitGraph {
         let available_width = device_pixels(width)
             - device_pixels(window.pixel_snap(REF_LABEL_PADDING.to_pixels(window.rem_size())))
             - if show_connector { gap } else { DevicePixels(0) };
-        let visible_count = fitting_ref_count(ref_names.len(), available_width, gap, |chip| {
+        let ref_chips = Self::merge_tracking_refs(ref_names, &self.remote_names(cx));
+        let visible_count = fitting_ref_count(ref_chips.len(), available_width, gap, |chip| {
             let chip = match chip {
                 RefChipMeasurement::Reference(index) => {
-                    let name = &ref_names[index];
+                    let (name, tracking_remotes) = &ref_chips[index];
                     Self::ref_chip(
                         name.clone(),
+                        tracking_remotes.clone(),
                         accent_color,
                         Self::is_head_ref(name, head_branch_name),
                         background,
@@ -2426,16 +2494,17 @@ impl GitGraph {
             .gap(REF_CHIP_GAP)
             .pl(REF_LABEL_PADDING)
             .children(
-                ref_names
+                ref_chips
                     .iter()
                     .take(visible_count)
                     .enumerate()
-                    .map(|(index, name)| {
+                    .map(|(index, (name, tracking_remotes))| {
                         div()
                             .min_w_0()
                             .when(index > 0, |this| this.flex_none())
                             .child(self.render_ref_chip(
                                 name.clone(),
+                                tracking_remotes.clone(),
                                 accent_color,
                                 Self::is_head_ref(name, head_branch_name),
                                 commit_idx,
@@ -2444,9 +2513,12 @@ impl GitGraph {
                             ))
                     }),
             )
-            .when(visible_count < ref_names.len(), |this| {
+            .when(visible_count < ref_chips.len(), |this| {
                 this.child(self.render_ref_count_chip(
-                    ref_names[visible_count..].to_vec(),
+                    ref_chips[visible_count..]
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .collect(),
                     accent_color,
                     commit_idx,
                     cx,
@@ -2464,13 +2536,17 @@ impl GitGraph {
     fn render_ref_chip(
         &self,
         name: SharedString,
+        tracking_remotes: Option<SharedString>,
         accent_color: gpui::Hsla,
         is_head: bool,
         commit_idx: usize,
         background: gpui::Hsla,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let tooltip_text = name.clone();
+        let tooltip_text: SharedString = match &tracking_remotes {
+            Some(tracking_remotes) => format!("{name} (also on {tracking_remotes})").into(),
+            None => name.clone(),
+        };
         let chip_id = SharedString::from(format!("git-graph-ref-chip-{commit_idx}-{name}"));
 
         div()
@@ -2483,6 +2559,7 @@ impl GitGraph {
             .overflow_hidden()
             .child(Self::ref_chip(
                 name.clone(),
+                tracking_remotes,
                 accent_color,
                 is_head,
                 background,
@@ -2585,6 +2662,7 @@ impl GitGraph {
         let head_sha = self.head_sha(cx);
         let head_branch_name = self.head_branch_name(cx);
         let show_inline_refs = !self.is_path_history() && !self.is_refs_column_visible();
+        let remote_names = self.remote_names(cx);
         let accent_colors = cx.theme().accents().clone();
         let background = cx.theme().colors().editor_background;
 
@@ -2714,14 +2792,15 @@ impl GitGraph {
                     let accent_color = accent_colors.color_for_index(commit.color_idx as u32);
                     let mut ref_names = commit.data.ref_names.clone();
                     Self::prioritize_head_ref(&mut ref_names, &head_branch_name);
-                    ref_names
+                    Self::merge_tracking_refs(ref_names, &remote_names)
                         .into_iter()
-                        .map(|name| {
+                        .map(|(name, tracking_remotes)| {
                             let is_head_ref = Self::is_head_ref(&name, &head_branch_name);
                             div()
                                 .flex_none()
                                 .child(self.render_ref_chip(
                                     name,
+                                    tracking_remotes,
                                     accent_color,
                                     is_head_ref,
                                     idx,
@@ -4099,11 +4178,14 @@ impl GitGraph {
                 )
                 .children((!ref_names.is_empty()).then(|| {
                     h_flex().gap_1().flex_wrap().justify_center().children(
-                        ref_names.iter().map(|name| {
+                        Self::merge_tracking_refs(ref_names.clone(), &self.remote_names(cx))
+                            .into_iter()
+                            .map(|(name, tracking_remotes)| {
                             let is_head =
                                 Self::is_head_ref(name.as_ref(), &head_branch_name);
                             self.render_ref_chip(
-                                name.clone(),
+                                name,
+                                tracking_remotes,
                                 accent_color,
                                 is_head,
                                 selected_idx,
@@ -6616,6 +6698,7 @@ mod tests {
                         .map(|name| {
                             GitGraph::ref_chip(
                                 name.clone(),
+                                None,
                                 gpui::Hsla::default(),
                                 false,
                                 gpui::Hsla::default(),
