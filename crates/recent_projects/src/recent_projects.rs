@@ -6,6 +6,7 @@ pub mod sidebar_recent_projects;
 mod ssh_config;
 
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -25,7 +26,7 @@ use fuzzy_nucleo::{
 };
 use gpui::{
     Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    Subscription, Task, TaskExt, WeakEntity, Window, actions, px,
+    Subscription, Task, TaskExt, WeakEntity, Window, WindowHandle, actions, px,
 };
 
 use picker::{
@@ -2075,6 +2076,17 @@ impl RecentProjectsDelegate {
                             });
                         }
                         return;
+                    } else if let Some((existing_window, existing_workspace)) =
+                        window_with_local_project(&paths, cx)
+                    {
+                        cx.defer(move |cx| {
+                            existing_window
+                                .update(cx, |multi_workspace, window, cx| {
+                                    multi_workspace.activate(existing_workspace, None, window, cx);
+                                    window.activate_window();
+                                })
+                                .log_err();
+                        });
                     } else {
                         workspace
                             .open_workspace_for_paths(OpenMode::NewWindow, paths, window, cx)
@@ -2420,6 +2432,29 @@ impl RecentProjectsDelegate {
             && !self.is_in_current_window_groups(workspace)
             && !self.is_open_folder(workspace)
     }
+}
+
+fn window_with_local_project(
+    paths: &[PathBuf],
+    cx: &App,
+) -> Option<(WindowHandle<MultiWorkspace>, Entity<Workspace>)> {
+    let requested_paths = paths.iter().cloned().collect::<HashSet<_>>();
+    cx.windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<MultiWorkspace>())
+        .find_map(|window| {
+            let multi_workspace = window.read(cx).ok()?;
+            let workspace = multi_workspace.workspaces().find(|workspace| {
+                let project = workspace.read(cx).project().read(cx);
+                project.is_local()
+                    && project
+                        .visible_worktrees(cx)
+                        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+                        .collect::<HashSet<_>>()
+                        == requested_paths
+            })?;
+            Some((window, workspace.clone()))
+        })
 }
 
 #[cfg(test)]
