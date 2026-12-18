@@ -616,7 +616,10 @@ pub fn render_redistributable_columns_resize_handles(
         };
         let on_drag_end: Option<Rc<dyn Fn(&mut App)>> = {
             Some(Rc::new(move |cx| {
-                columns_state.update(cx, |state, _| state.commit_preview());
+                columns_state.update(cx, |state, cx| {
+                    state.commit_preview();
+                    cx.notify();
+                });
             }))
         };
         children.push(render_column_resize_divider(
