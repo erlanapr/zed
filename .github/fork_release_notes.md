@@ -9,6 +9,12 @@ Zed 1.33.0 with a Git Graph that works like VS Code's Git Graph extension.
 - **Compare two commits**: click one commit, right-click another, then pick **Compare with &lt;sha&gt;**. Cmd-click on two commits also works. The comparison opens in Zed's own diff view.
 - **Commit details below the list**, VS Code style: Commit, Parents, Author, Date and message on the left, changed files on the right. Drag the divider to resize. To get the side panel back, set `"git_graph": { "details_position": "right" }`.
 - **File History sidebar**: right-click a file → **View File History** opens a sidebar listing that file's commits. Clicking one shows that file's changes in the editor while the sidebar stays open.
+- **Uncommitted Changes row** at the top of the graph and of File History whenever you have changes. Click it to see the changed files, or compare it with any commit.
+- **One chip for a branch and its remote**: when `main` and `origin/main` point to the same commit they show as `main │ origin`.
+- **Column layout is remembered**: widths and hidden columns carry over to every graph you open.
+- **Inline blame on uncommitted lines** shows `You • Uncommitted changes` instead of nothing.
+- **Open Recent (Ctrl-R) → New Window** switches to the window that already has the project open instead of opening a second one.
+- **Git panel count badge** stays visible while the panel is open.
 - **Search** also matches branch and tag names.
 - **Custom git commands** from `tasks.json` (tag `git-command`) appear in the commit menu without a "Custom Commands" heading.
 - **Git panel** sections are named "Staged Changes" / "Changes".
