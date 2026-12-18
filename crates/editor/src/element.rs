@@ -156,7 +156,7 @@ struct InlineBlameLayout {
     element: AnyElement,
     bounds: Bounds<Pixels>,
     buffer_id: BufferId,
-    entry: BlameEntry,
+    entry: Option<BlameEntry>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2214,13 +2214,24 @@ impl EditorElement {
             padding * em_width
         };
 
-        let (buffer_id, entry) = blame
+        let buffer_id = row_info.buffer_id?;
+        let entry = blame
             .update(cx, |blame, cx| {
                 blame.blame_for_rows(&[*row_info], cx).next()
             })
-            .flatten()?;
+            .flatten()
+            .map(|(_, entry)| entry);
 
-        let mut element = render_inline_blame_entry(entry.clone(), &self.style, cx)?;
+        let mut element = match &entry {
+            Some(entry) => render_inline_blame_entry(entry.clone(), &self.style, cx)?,
+            None => {
+                if !blame.update(cx, |blame, cx| blame.is_uncommitted_row(row_info, cx)) {
+                    return None;
+                }
+                let renderer = cx.global::<GlobalBlameRenderer>().0.clone();
+                renderer.render_inline_uncommitted_entry(&self.style.text, cx)?
+            }
+        };
 
         let start_y =
             content_origin.y + line_height * ((display_row.as_f64() - scroll_position.y) as f32);
@@ -10226,9 +10237,9 @@ impl Element for EditorElement {
                         content_origin,
                         gutter_hitbox: gutter_hitbox.clone(),
                         text_hitbox: text_hitbox.clone(),
-                        inline_blame_bounds: inline_blame_layout
-                            .as_ref()
-                            .map(|layout| (layout.bounds, layout.buffer_id, layout.entry.clone())),
+                        inline_blame_bounds: inline_blame_layout.as_ref().and_then(|layout| {
+                            Some((layout.bounds, layout.buffer_id, layout.entry.clone()?))
+                        }),
                         display_hunks: display_hunks.clone(),
                         diff_hunk_control_bounds,
                     });

@@ -141,6 +141,10 @@ pub trait BlameRenderer {
         _: &mut App,
     ) -> Option<AnyElement>;
 
+    fn render_inline_uncommitted_entry(&self, _: &TextStyle, _: &mut App) -> Option<AnyElement> {
+        None
+    }
+
     fn render_blame_entry_popover(
         &self,
         _: BlameEntry,
@@ -431,6 +435,19 @@ impl GitBlame {
             cursor.seek_forward(&buffer_row, Bias::Right);
             Some((buffer_id, cursor.item()?.blame.clone()?))
         })
+    }
+
+    pub fn is_uncommitted_row(&mut self, row_info: &RowInfo, cx: &mut App) -> bool {
+        let (Some(buffer_id), Some(buffer_row)) = (row_info.buffer_id, row_info.buffer_row) else {
+            return false;
+        };
+        self.sync(cx, buffer_id);
+        let Some(buffer_blame) = self.buffers.get(&buffer_id) else {
+            return false;
+        };
+        let mut cursor = buffer_blame.entries.cursor::<u32>(());
+        cursor.seek_forward(&buffer_row, Bias::Right);
+        cursor.item().is_some_and(|item| item.blame.is_none())
     }
 
     pub fn max_author_length(&mut self, cx: &mut App) -> usize {

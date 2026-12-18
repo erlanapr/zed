@@ -332,6 +332,25 @@ impl BlameRenderer for GitBlameRenderer {
         )
     }
 
+    fn render_inline_uncommitted_entry(
+        &self,
+        style: &TextStyle,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        Some(
+            h_flex()
+                .id("inline-blame")
+                .w_full()
+                .font(style.font())
+                .text_color(cx.theme().status().hint)
+                .line_height(style.line_height)
+                .child(Icon::new(IconName::FileGit).color(Color::Hint))
+                .child("You • Uncommitted changes")
+                .gap_2()
+                .into_any(),
+        )
+    }
+
     fn render_blame_entry_popover(
         &self,
         blame: BlameEntry,

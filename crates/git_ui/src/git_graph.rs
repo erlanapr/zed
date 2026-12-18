@@ -1127,6 +1127,12 @@ impl LaneState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum UncommittedChangesParent {
+    Head(Oid),
+    NewestLoggedCommit,
+}
+
 struct CommitEntry {
     data: Arc<InitialGraphCommitData>,
     lane: usize,
@@ -1384,12 +1390,28 @@ impl GraphData {
         self.max_commit_count = AllCommitCount::Loading(self.commits.len());
     }
 
-    fn add_uncommitted_changes_entry(&mut self, head_sha: Oid) {
-        self.add_commits(&[Arc::new(InitialGraphCommitData {
-            sha: Oid::ZERO,
-            parents: smallvec![head_sha],
-            ref_names: Vec::new(),
-        })]);
+    fn add_commits_below_uncommitted_changes(
+        &mut self,
+        commits: &[Arc<InitialGraphCommitData>],
+        uncommitted_changes_parent: Option<UncommittedChangesParent>,
+    ) {
+        if self.commits.is_empty() {
+            let parent_sha = match uncommitted_changes_parent {
+                Some(UncommittedChangesParent::Head(head_sha)) => Some(head_sha),
+                Some(UncommittedChangesParent::NewestLoggedCommit) => {
+                    commits.first().map(|commit| commit.sha)
+                }
+                None => None,
+            };
+            if let Some(parent_sha) = parent_sha {
+                self.add_commits(&[Arc::new(InitialGraphCommitData {
+                    sha: Oid::ZERO,
+                    parents: smallvec![parent_sha],
+                    ref_names: Vec::new(),
+                })]);
+            }
+        }
+        self.add_commits(commits);
     }
 
     fn has_uncommitted_changes_entry(&self) -> bool {
@@ -2237,13 +2259,8 @@ impl GitGraph {
 
                         if let Some(pending_selection_index) =
                             repository.update(cx, |repository, cx| {
-                                if self.graph_data.commits.is_empty()
-                                    && let Some(head_sha) = uncommitted_changes_parent
-                                {
-                                    self.graph_data.add_uncommitted_changes_entry(head_sha);
-                                }
-                                let commit_offset = self.graph_data.repository_commit_offset();
-                                let old_count = self.graph_data.commits.len() - commit_offset;
+                                let old_count = self.graph_data.commits.len()
+                                    - self.graph_data.repository_commit_offset();
                                 let GraphDataResponse {
                                     commits,
                                     is_loading,
@@ -2254,7 +2271,11 @@ impl GitGraph {
                                     old_count..*commit_count,
                                     cx,
                                 );
-                                self.graph_data.add_commits(commits);
+                                self.graph_data.add_commits_below_uncommitted_changes(
+                                    commits,
+                                    uncommitted_changes_parent,
+                                );
+                                let commit_offset = self.graph_data.repository_commit_offset();
 
                                 let pending_sha_index = self.pending_select_sha.and_then(|oid| {
                                     repository
@@ -2316,12 +2337,8 @@ impl GitGraph {
                 let commits = repository
                     .graph_data(self.log_source.clone(), self.log_order, 0..usize::MAX, cx)
                     .commits;
-                if self.graph_data.commits.is_empty()
-                    && let Some(head_sha) = uncommitted_changes_parent
-                {
-                    self.graph_data.add_uncommitted_changes_entry(head_sha);
-                }
-                self.graph_data.add_commits(commits);
+                self.graph_data
+                    .add_commits_below_uncommitted_changes(commits, uncommitted_changes_parent);
             });
         }
     }
@@ -2332,7 +2349,14 @@ impl GitGraph {
             .unwrap_or(0)
     }
 
-    fn uncommitted_changes_parent(&self, cx: &App) -> Option<Oid> {
+    fn uncommitted_changes_parent(&self, cx: &App) -> Option<UncommittedChangesParent> {
+        if let LogSource::Path(repo_path) = &self.log_source {
+            let repository = self.get_repository(cx)?;
+            return repository
+                .read(cx)
+                .status_for_path(repo_path)
+                .map(|_| UncommittedChangesParent::NewestLoggedCommit);
+        }
         if self.uncommitted_changes_count(cx) == 0 {
             return None;
         }
@@ -2345,7 +2369,10 @@ impl GitGraph {
                 .is_some_and(|head_branch_name| branch_names.contains(head_branch_name)),
             LogSource::Sha(_) | LogSource::Path(_) => false,
         };
-        log_includes_head.then(|| self.head_sha(cx)).flatten()
+        log_includes_head
+            .then(|| self.head_sha(cx))
+            .flatten()
+            .map(UncommittedChangesParent::Head)
     }
 
     fn get_repository(&self, cx: &App) -> Option<Entity<Repository>> {
@@ -2910,10 +2937,14 @@ impl GitGraph {
                 .id(ElementId::NamedInteger("commit-subject".into(), idx as u64))
                 .overflow_hidden()
                 .child(
-                    Label::new(format!(
-                        "Uncommitted Changes ({})",
-                        self.uncommitted_changes_count(cx)
-                    ))
+                    Label::new(if self.is_path_history() {
+                        "Uncommitted Changes".to_string()
+                    } else {
+                        format!(
+                            "Uncommitted Changes ({})",
+                            self.uncommitted_changes_count(cx)
+                        )
+                    })
                     .weight(FontWeight::BOLD)
                     .truncate(),
                 )
@@ -3458,7 +3489,7 @@ impl GitGraph {
         };
 
         if commit_entry.data.sha == Oid::ZERO {
-            self.open_uncommitted_changes(None, window, cx);
+            self.open_uncommitted_changes(window, cx);
             return;
         }
 
@@ -3490,12 +3521,19 @@ impl GitGraph {
         );
     }
 
-    fn open_uncommitted_changes(
-        &self,
-        status_entry: Option<GitStatusEntry>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_uncommitted_changes(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let status_entry = match &self.log_source {
+            LogSource::Path(repo_path) => self
+                .get_repository(cx)
+                .and_then(|repository| repository.read(cx).status_for_path(repo_path))
+                .map(|status_entry| GitStatusEntry {
+                    repo_path: status_entry.repo_path,
+                    status: status_entry.status,
+                    staging: status_entry.status.staging(),
+                    diff_stat: status_entry.diff_stat,
+                }),
+            _ => None,
+        };
         self.workspace
             .update(cx, |workspace, cx| {
                 ProjectDiff::deploy_at(workspace, status_entry, window, cx);
@@ -5334,11 +5372,6 @@ impl GitGraph {
                 let uncommitted_changes_parent = self.uncommitted_changes_parent(cx);
                 let (commit_count, is_loading) = if let Some(repository) = self.get_repository(cx) {
                     repository.update(cx, |repository, cx| {
-                        if self.graph_data.commits.is_empty()
-                            && let Some(head_sha) = uncommitted_changes_parent
-                        {
-                            self.graph_data.add_uncommitted_changes_entry(head_sha);
-                        }
                         // Start loading the graph data if we haven't started already
                         let GraphDataResponse {
                             commits,
@@ -5350,7 +5383,10 @@ impl GitGraph {
                             0..usize::MAX,
                             cx,
                         );
-                        self.graph_data.add_commits(commits);
+                        self.graph_data.add_commits_below_uncommitted_changes(
+                            commits,
+                            uncommitted_changes_parent,
+                        );
                         (self.graph_data.commits.len(), is_loading)
                     })
                 } else {
