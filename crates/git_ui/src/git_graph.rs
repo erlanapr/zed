@@ -2,13 +2,15 @@ pub use crate::commit_context_menu::{CopyCommitSha, CopyCommitTag, OpenCommitVie
 use crate::{
     commit_context_menu::{
         CUSTOM_GIT_COMMANDS_DOCS_SLUG, CommitContextMenuData, CommitContextMenuSource,
-        commit_context_menu, git_context_menu_tasks, git_task_context,
+        commit_context_menu, git_context_menu_tasks, git_task_context, open_commit_comparison,
     },
     commit_tooltip::CommitAvatar,
     commit_view::{CommitView, CommitViewOptions},
     file_history_panel::FileHistoryPanel,
+    git_panel::GitStatusEntry,
     git_status_icon,
     git_timestamp::format_git_timestamp,
+    project_diff::ProjectDiff,
 };
 use collections::{BTreeMap, HashMap, IndexSet};
 use editor::Editor;
@@ -36,7 +38,7 @@ use project::{
     ProjectPath, TaskSourceKind,
     git_store::{
         CommitDataState, CommitDiff, CommitFile, GitGraphEvent, GitStore, GitStoreEvent,
-        GraphDataResponse, Repository, RepositoryEvent, RepositoryId,
+        GraphDataResponse, Repository, RepositoryEvent, RepositoryId, StatusEntry,
     },
 };
 use settings::{GitDateStyle, GitGraphDetailsPosition, RegisterSetting, Settings};
@@ -491,7 +493,26 @@ impl ChangedFileEntry {
         }
     }
 
-    fn open_in_commit_view(
+    fn from_status_entry(status_entry: &StatusEntry) -> Self {
+        Self {
+            status: status_entry.status,
+            file_name: status_entry
+                .repo_path
+                .file_name()
+                .map(|name| name.to_string())
+                .unwrap_or_default()
+                .into(),
+            dir_path: status_entry
+                .repo_path
+                .parent()
+                .map(|parent| parent.as_unix_str().to_string())
+                .unwrap_or_default()
+                .into(),
+            repo_path: status_entry.repo_path.clone(),
+        }
+    }
+
+    fn open_changes(
         &self,
         commit_sha: &SharedString,
         repository: &WeakEntity<Repository>,
@@ -499,6 +520,21 @@ impl ChangedFileEntry {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if commit_sha.as_ref() == Oid::ZERO.to_string() {
+            let status_entry = GitStatusEntry {
+                repo_path: self.repo_path.clone(),
+                status: self.status,
+                staging: self.status.staging(),
+                diff_stat: None,
+            };
+            workspace
+                .update(cx, |workspace, cx| {
+                    ProjectDiff::deploy_at(workspace, Some(status_entry), window, cx);
+                })
+                .log_err();
+            return;
+        }
+
         CommitView::open(
             commit_sha.to_string(),
             repository.clone(),
@@ -554,7 +590,7 @@ impl ChangedFileEntry {
             .on_click({
                 let entry = self.clone();
                 move |_, window, cx| {
-                    entry.open_in_commit_view(&commit_sha, &repository, &workspace, window, cx);
+                    entry.open_changes(&commit_sha, &repository, &workspace, window, cx);
                 }
             })
             .into_any_element()
@@ -1318,6 +1354,24 @@ impl GraphData {
         }
 
         self.max_commit_count = AllCommitCount::Loading(self.commits.len());
+    }
+
+    fn add_uncommitted_changes_entry(&mut self, head_sha: Oid) {
+        self.add_commits(&[Arc::new(InitialGraphCommitData {
+            sha: Oid::ZERO,
+            parents: smallvec![head_sha],
+            ref_names: Vec::new(),
+        })]);
+    }
+
+    fn has_uncommitted_changes_entry(&self) -> bool {
+        self.commits
+            .first()
+            .is_some_and(|commit| commit.data.sha == Oid::ZERO)
+    }
+
+    fn repository_commit_offset(&self) -> usize {
+        usize::from(self.has_uncommitted_changes_entry())
     }
 }
 
@@ -2113,7 +2167,8 @@ impl GitGraph {
                             let pending_sha_index = repository
                                 .read(cx)
                                 .get_graph_data(source.clone(), *order)
-                                .and_then(|data| data.commit_oid_to_index.get(&oid).copied());
+                                .and_then(|data| data.commit_oid_to_index.get(&oid).copied())
+                                .map(|index| index + self.graph_data.repository_commit_offset());
                             match pending_sha_index {
                                 Some(index) => {
                                     self.select_entry(index, ScrollStrategy::Nearest, cx)
@@ -2134,10 +2189,17 @@ impl GitGraph {
                         cx.notify();
                     }
                     GitGraphEvent::CountUpdated(commit_count) => {
-                        let old_count = self.graph_data.commits.len();
+                        let uncommitted_changes_parent = self.uncommitted_changes_parent(cx);
 
                         if let Some(pending_selection_index) =
                             repository.update(cx, |repository, cx| {
+                                if self.graph_data.commits.is_empty()
+                                    && let Some(head_sha) = uncommitted_changes_parent
+                                {
+                                    self.graph_data.add_uncommitted_changes_entry(head_sha);
+                                }
+                                let commit_offset = self.graph_data.repository_commit_offset();
+                                let old_count = self.graph_data.commits.len() - commit_offset;
                                 let GraphDataResponse {
                                     commits,
                                     is_loading,
@@ -2151,9 +2213,10 @@ impl GitGraph {
                                 self.graph_data.add_commits(commits);
 
                                 let pending_sha_index = self.pending_select_sha.and_then(|oid| {
-                                    repository.get_graph_data(source.clone(), *order).and_then(
-                                        |data| data.commit_oid_to_index.get(&oid).copied(),
-                                    )
+                                    repository
+                                        .get_graph_data(source.clone(), *order)
+                                        .and_then(|data| data.commit_oid_to_index.get(&oid).copied())
+                                        .map(|index| index + commit_offset)
                                 });
 
                                 if !is_loading && pending_sha_index.is_none() {
@@ -2168,6 +2231,16 @@ impl GitGraph {
 
                         cx.notify();
                     }
+                }
+            }
+            RepositoryEvent::StatusesChanged => {
+                let shows_uncommitted_changes = self.uncommitted_changes_parent(cx).is_some();
+                if !self.graph_data.commits.is_empty()
+                    && shows_uncommitted_changes != self.graph_data.has_uncommitted_changes_entry()
+                {
+                    self.invalidate_state(cx);
+                } else {
+                    cx.notify();
                 }
             }
             RepositoryEvent::TagsChanged => {
@@ -2193,14 +2266,42 @@ impl GitGraph {
     }
 
     fn fetch_initial_graph_data(&mut self, cx: &mut App) {
+        let uncommitted_changes_parent = self.uncommitted_changes_parent(cx);
         if let Some(repository) = self.get_repository(cx) {
             repository.update(cx, |repository, cx| {
                 let commits = repository
                     .graph_data(self.log_source.clone(), self.log_order, 0..usize::MAX, cx)
                     .commits;
+                if self.graph_data.commits.is_empty()
+                    && let Some(head_sha) = uncommitted_changes_parent
+                {
+                    self.graph_data.add_uncommitted_changes_entry(head_sha);
+                }
                 self.graph_data.add_commits(commits);
             });
         }
+    }
+
+    fn uncommitted_changes_count(&self, cx: &App) -> usize {
+        self.get_repository(cx)
+            .map(|repository| repository.read(cx).status_summary().count)
+            .unwrap_or(0)
+    }
+
+    fn uncommitted_changes_parent(&self, cx: &App) -> Option<Oid> {
+        if self.uncommitted_changes_count(cx) == 0 {
+            return None;
+        }
+        let head_branch_name = self.head_branch_name(cx);
+        let log_includes_head = match &self.log_source {
+            LogSource::All => true,
+            LogSource::Branch(branch_name) => head_branch_name.as_ref() == Some(branch_name),
+            LogSource::Branches(branch_names) => head_branch_name
+                .as_ref()
+                .is_some_and(|head_branch_name| branch_names.contains(head_branch_name)),
+            LogSource::Sha(_) | LogSource::Path(_) => false,
+        };
+        log_includes_head.then(|| self.head_sha(cx)).flatten()
     }
 
     fn get_repository(&self, cx: &App) -> Option<Entity<Repository>> {
@@ -2507,6 +2608,7 @@ impl GitGraph {
                     ..(range.end + FETCH_RANGE)
                         .min(self.graph_data.commits.len().saturating_sub(1))]
                     .iter()
+                    .filter(|commit| commit.data.sha != Oid::ZERO)
                     .for_each(|commit| {
                         repository.fetch_commit_data(commit.data.sha, false, cx);
                     });
@@ -2522,6 +2624,10 @@ impl GitGraph {
                         .map(|_| div().h(row_height).into_any_element())
                         .collect();
                 };
+
+                if commit.data.sha == Oid::ZERO {
+                    return self.render_uncommitted_changes_row(idx, cx);
+                }
 
                 let data = repository.update(cx, |repository, cx| {
                     repository
@@ -2660,6 +2766,39 @@ impl GitGraph {
                 ]
             })
             .collect()
+    }
+
+    fn render_uncommitted_changes_row(&self, idx: usize, cx: &App) -> Vec<AnyElement> {
+        let is_selected = self.selected_entry_idx == Some(idx);
+        let column_label = |label: SharedString| {
+            Label::new(label)
+                .when(!is_selected, |label| label.color(Color::Muted))
+                .truncate()
+                .into_any_element()
+        };
+        let formatted_time = format_timestamp(
+            OffsetDateTime::now_utc().unix_timestamp(),
+            GitGraphSettings::get_global(cx).date_style,
+            cx,
+        );
+
+        vec![
+            div()
+                .id(ElementId::NamedInteger("commit-subject".into(), idx as u64))
+                .overflow_hidden()
+                .child(
+                    Label::new(format!(
+                        "Uncommitted Changes ({})",
+                        self.uncommitted_changes_count(cx)
+                    ))
+                    .weight(FontWeight::BOLD)
+                    .truncate(),
+                )
+                .into_any_element(),
+            column_label(formatted_time.into()),
+            column_label("*".into()),
+            column_label("*".into()),
+        ]
     }
 
     fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2933,6 +3072,15 @@ impl GitGraph {
             return;
         };
 
+        if sha == Oid::ZERO {
+            self._commit_diff_task = None;
+            self.selected_commit_message = None;
+            self._selected_commit_message_task = None;
+            cx.emit(ItemEvent::Edit);
+            cx.notify();
+            return;
+        }
+
         let diff_handle = sha.to_string();
 
         self.load_selected_commit_message(cx, &sha, &repository);
@@ -3153,7 +3301,7 @@ impl GitGraph {
                 .read(cx)
                 .get_graph_data(this.log_source.clone(), this.log_order)
                 .and_then(|data| data.commit_oid_to_index.get(&oid))
-                .copied()
+                .map(|index| index + this.graph_data.repository_commit_offset())
             else {
                 this.pending_select_sha = Some(oid);
                 return;
@@ -3186,6 +3334,11 @@ impl GitGraph {
             return;
         };
 
+        if commit_entry.data.sha == Oid::ZERO {
+            self.open_uncommitted_changes(None, window, cx);
+            return;
+        }
+
         let Some(repository) = self.get_repository(cx) else {
             return;
         };
@@ -3214,8 +3367,26 @@ impl GitGraph {
         );
     }
 
+    fn open_uncommitted_changes(
+        &self,
+        status_entry: Option<GitStatusEntry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                ProjectDiff::deploy_at(workspace, status_entry, window, cx);
+            })
+            .log_err();
+    }
+
     fn copy_commit_sha(&mut self, entry_index: usize, cx: &mut Context<Self>) {
-        let Some(commit) = self.graph_data.commits.get(entry_index) else {
+        let Some(commit) = self
+            .graph_data
+            .commits
+            .get(entry_index)
+            .filter(|commit| commit.data.sha != Oid::ZERO)
+        else {
             return;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(commit.data.sha.to_string()));
@@ -3376,7 +3547,12 @@ impl GitGraph {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(commit) = self.graph_data.commits.get(index) else {
+        let Some(commit) = self
+            .graph_data
+            .commits
+            .get(index)
+            .filter(|commit| commit.data.sha != Oid::ZERO)
+        else {
             return;
         };
         let compare_base = self
@@ -3680,11 +3856,16 @@ impl GitGraph {
             return Empty.into_any_element();
         };
 
-        let data = repository.update(cx, |repository, cx| {
-            repository
-                .fetch_commit_data(commit_entry.data.sha, false, cx)
-                .clone()
-        });
+        let is_uncommitted_changes = commit_entry.data.sha == Oid::ZERO;
+        let data = if is_uncommitted_changes {
+            CommitDataState::Loading(None)
+        } else {
+            repository.update(cx, |repository, cx| {
+                repository
+                    .fetch_commit_data(commit_entry.data.sha, false, cx)
+                    .clone()
+            })
+        };
 
         let full_sha: SharedString = commit_entry.data.sha.to_string().into();
         let short_sha: SharedString = full_sha.chars().take(7).collect::<String>().into();
@@ -3732,12 +3913,22 @@ impl GitGraph {
         } else {
             format!("{author_name} <{author_email}>")
         };
-        let summary_fields = [
-            ("Commit:", full_sha.to_string()),
-            ("Parents:", parent_shas),
-            ("Author:", author_line),
-            ("Date:", date_string.clone()),
-        ];
+        let (summary_fields, commit_message) = if is_uncommitted_changes {
+            (
+                vec![("Parent:", parent_shas)],
+                SharedString::from("Uncommitted Changes"),
+            )
+        } else {
+            (
+                vec![
+                    ("Commit:", full_sha.to_string()),
+                    ("Parents:", parent_shas),
+                    ("Author:", author_line),
+                    ("Date:", date_string.clone()),
+                ],
+                commit_message,
+            )
+        };
 
         let remote = repository.update(cx, |repo, cx| {
             let remote_url = repo.default_remote_url()?;
@@ -3762,29 +3953,41 @@ impl GitGraph {
                 .render(window, cx)
         };
 
-        let changed_files_count = self
-            .selected_commit_diff
-            .as_ref()
-            .map(|diff| diff.files.len())
-            .unwrap_or(0);
-
-        let (total_lines_added, total_lines_removed) =
-            self.selected_commit_diff_stats.unwrap_or((0, 0));
-
-        let changed_file_entries: Vec<ChangedFileEntry> = self
-            .selected_commit_diff
-            .as_ref()
-            .map(|diff| {
-                let mut files = diff.files.iter().collect::<Vec<_>>();
-                if !self.changed_files_view_mode.is_tree() {
-                    files.sort_by_key(|file| file.status());
-                }
-                files
-                    .into_iter()
-                    .map(|file| ChangedFileEntry::from_commit_file(file, cx))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let (changed_file_entries, (total_lines_added, total_lines_removed)) =
+            if is_uncommitted_changes {
+                let status_entries = repository.read(cx).cached_status().collect::<Vec<_>>();
+                let line_totals = status_entries
+                    .iter()
+                    .filter_map(|status_entry| status_entry.diff_stat)
+                    .fold((0, 0), |(added, removed), diff_stat| {
+                        (
+                            added + diff_stat.added as usize,
+                            removed + diff_stat.deleted as usize,
+                        )
+                    });
+                let entries = status_entries
+                    .iter()
+                    .map(ChangedFileEntry::from_status_entry)
+                    .collect::<Vec<_>>();
+                (entries, line_totals)
+            } else {
+                let entries = self
+                    .selected_commit_diff
+                    .as_ref()
+                    .map(|diff| {
+                        let mut files = diff.files.iter().collect::<Vec<_>>();
+                        if !self.changed_files_view_mode.is_tree() {
+                            files.sort_by_key(|file| file.status());
+                        }
+                        files
+                            .into_iter()
+                            .map(|file| ChangedFileEntry::from_commit_file(file, cx))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (entries, self.selected_commit_diff_stats.unwrap_or((0, 0)))
+            };
+        let changed_files_count = changed_file_entries.len();
         let changed_file_entries = Rc::new(changed_file_entries);
         let tree_entries: Rc<Vec<ChangedFileTreeEntry>> = if self.changed_files_view_mode.is_tree()
         {
@@ -4256,13 +4459,17 @@ impl GitGraph {
                 .h_full()
                 .bg(background)
                 .flex_basis(DefiniteLength::Fraction(details_ratio))
-                .child(header)
-                .child(Divider::horizontal())
-                .child(message)
-                .child(Divider::horizontal())
+                .when(!is_uncommitted_changes, |panel| {
+                    panel
+                        .child(header)
+                        .child(Divider::horizontal())
+                        .child(message)
+                        .child(Divider::horizontal())
+                })
                 .child(changed_files)
-                .child(Divider::horizontal())
-                .child(footer)
+                .when(!is_uncommitted_changes, |panel| {
+                    panel.child(Divider::horizontal()).child(footer)
+                })
                 .into_any_element()
         }
     }
@@ -4395,12 +4602,17 @@ impl GitGraph {
                             background
                         };
 
+                        let is_uncommitted_changes = row.data.sha == Oid::ZERO;
                         draw_commit_circle(
                             commit_x,
                             row_y_center,
-                            row_color,
+                            if is_uncommitted_changes {
+                                theme.colors().text_muted
+                            } else {
+                                row_color
+                            },
                             node_background,
-                            head_sha == Some(row.data.sha),
+                            is_uncommitted_changes || head_sha == Some(row.data.sha),
                             window,
                         );
                     }
@@ -4836,9 +5048,9 @@ impl GitGraph {
             return;
         };
 
-        CommitView::open_compare(
-            base.to_string(),
-            target.to_string(),
+        open_commit_comparison(
+            base,
+            target,
             repository.downgrade(),
             self.workspace.clone(),
             window,
@@ -4955,8 +5167,14 @@ impl GitGraph {
                 (count, is_loading)
             }
             AllCommitCount::NotLoaded => {
+                let uncommitted_changes_parent = self.uncommitted_changes_parent(cx);
                 let (commit_count, is_loading) = if let Some(repository) = self.get_repository(cx) {
                     repository.update(cx, |repository, cx| {
+                        if self.graph_data.commits.is_empty()
+                            && let Some(head_sha) = uncommitted_changes_parent
+                        {
+                            self.graph_data.add_uncommitted_changes_entry(head_sha);
+                        }
                         // Start loading the graph data if we haven't started already
                         let GraphDataResponse {
                             commits,
@@ -4969,7 +5187,7 @@ impl GitGraph {
                             cx,
                         );
                         self.graph_data.add_commits(commits);
-                        (commits.len(), is_loading)
+                        (self.graph_data.commits.len(), is_loading)
                     })
                 } else {
                     (0, false)

@@ -214,6 +214,11 @@ impl OidFormat {
 }
 
 impl Oid {
+    pub const ZERO: Self = Self {
+        bytes: [0; SHA256_BYTE_LENGTH],
+        format: OidFormat::Sha1,
+    };
+
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let format = match bytes.len() {
             SHA1_BYTE_LENGTH => OidFormat::Sha1,

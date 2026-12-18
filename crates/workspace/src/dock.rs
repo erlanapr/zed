@@ -1546,7 +1546,6 @@ impl Render for PanelButtons {
                             div().relative().child(button).when_some(
                                 icon_label
                                     .clone()
-                                    .filter(|_| !is_active_button)
                                     .and_then(|label| label.parse::<usize>().ok()),
                                 |this, count| this.child(CountBadge::new(count)),
                             )

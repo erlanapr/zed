@@ -1,4 +1,4 @@
-use crate::{commit_view::CommitView, create_tag_at_commit};
+use crate::{branch_diff::BranchDiff, commit_view::CommitView, create_tag_at_commit};
 use git::Oid;
 use gpui::{
     Action, ClipboardItem, Entity, FocusHandle, KeyContext, SharedString, WeakEntity, Window,
@@ -30,6 +30,57 @@ pub(crate) struct CommitContextMenuData {
     pub(crate) sha: Oid,
     pub(crate) tag_names: Vec<SharedString>,
     pub(crate) compare_base: Option<Oid>,
+}
+
+pub(crate) fn open_commit_comparison(
+    base: Oid,
+    target: Oid,
+    repository: WeakEntity<Repository>,
+    workspace: WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let committed_side = match (base == Oid::ZERO, target == Oid::ZERO) {
+        (true, false) => target,
+        (false, true) => base,
+        _ => {
+            CommitView::open_compare(
+                base.to_string(),
+                target.to_string(),
+                repository,
+                workspace,
+                window,
+                cx,
+            );
+            return;
+        }
+    };
+    let Some(repository) = repository.upgrade() else {
+        return;
+    };
+    workspace
+        .update(cx, |workspace, cx| {
+            let project = workspace.project().clone();
+            BranchDiff::deploy_branch_diff_with_base_ref(
+                workspace,
+                project,
+                repository,
+                committed_side.to_string().into(),
+                None,
+                None,
+                window,
+                cx,
+            );
+        })
+        .log_err();
+}
+
+fn compare_base_label(compare_base: Oid) -> String {
+    if compare_base == Oid::ZERO {
+        "Compare with Uncommitted Changes".to_string()
+    } else {
+        format!("Compare with {}", compare_base.display_short())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,15 +141,15 @@ pub(crate) fn commit_context_menu(
                 let repository = repository.clone();
                 let workspace = workspace.clone();
                 menu.entry(
-                    format!("Compare with {}", compare_base.display_short()),
+                    compare_base_label(compare_base),
                     None,
                     move |window, cx| {
                         let Some(repository) = repository.clone() else {
                             return;
                         };
-                        CommitView::open_compare(
-                            compare_base.to_string(),
-                            sha.to_string(),
+                        open_commit_comparison(
+                            compare_base,
+                            sha,
                             repository,
                             workspace.clone(),
                             window,
