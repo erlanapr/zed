@@ -13,6 +13,7 @@ use crate::{
     project_diff::ProjectDiff,
 };
 use collections::{BTreeMap, HashMap, HashSet, IndexSet};
+use db::kvp::KeyValueStore;
 use editor::Editor;
 use file_icons::FileIcons;
 use git::{
@@ -90,6 +91,33 @@ const GRAPH_COLUMN_INDEX: usize = 1;
 const GRAPH_LAYOUT_TABLE_OFFSET: usize = 2;
 const ROW_VERTICAL_PADDING: Pixels = px(4.0);
 const PATH_HISTORY_COMMIT_COLUMN_INDEX: usize = 3;
+const GRAPH_LAYOUT_KEY: &str = "git_graph_layout";
+const GRAPH_LAYOUT_SAVE_DELAY: Duration = Duration::from_millis(500);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedGraphLayout {
+    column_fractions: Vec<f32>,
+    hidden_columns: Vec<bool>,
+}
+
+impl SavedGraphLayout {
+    fn load(cx: &App) -> Option<Self> {
+        let column_count = GRAPH_LAYOUT_TABLE_OFFSET + TABLE_COLUMN_COUNT;
+        let saved = KeyValueStore::global(cx)
+            .read_kvp(GRAPH_LAYOUT_KEY)
+            .log_err()
+            .flatten()?;
+        let layout = serde_json::from_str::<Self>(&saved).log_err()?;
+        let is_valid = layout.column_fractions.len() == column_count
+            && layout.hidden_columns.len() == column_count
+            && layout
+                .column_fractions
+                .iter()
+                .all(|fraction| fraction.is_finite() && *fraction > 0.)
+            && layout.hidden_columns.iter().any(|is_hidden| !is_hidden);
+        is_valid.then_some(layout)
+    }
+}
 
 const REF_CHIP_GAP: Rems = rems(0.25);
 const REF_LABEL_PADDING: Rems = rems(0.375);
@@ -1773,6 +1801,7 @@ pub struct GitGraph {
     context_menu: Option<GitGraphContextMenu>,
     table_interaction_state: Entity<TableInteractionState>,
     column_widths: Entity<RedistributableColumnsState>,
+    _save_graph_layout_task: Option<Task<()>>,
     is_in_sidebar: bool,
     /// Per-column visibility mask owned by the view (not the resize state) so columns can be
     /// hidden regardless of whether the table is resizable. `true` means the column is hidden.
@@ -1994,6 +2023,11 @@ impl GitGraph {
             state
         });
 
+        let saved_layout = if matches!(log_source, LogSource::Path(_)) {
+            None
+        } else {
+            SavedGraphLayout::load(cx)
+        };
         let column_widths = if matches!(log_source, LogSource::Path(_)) {
             cx.new(|_cx| {
                 RedistributableColumnsState::new(
@@ -2008,17 +2042,17 @@ impl GitGraph {
                 )
             })
         } else {
+            let column_fractions = saved_layout
+                .as_ref()
+                .map(|layout| layout.column_fractions.clone())
+                .unwrap_or_else(|| vec![0.18, 0.14, 0.35, 0.13, 0.11, 0.09]);
             cx.new(|_cx| {
                 RedistributableColumnsState::new(
                     GRAPH_LAYOUT_TABLE_OFFSET + TABLE_COLUMN_COUNT,
-                    vec![
-                        DefiniteLength::Fraction(0.18),
-                        DefiniteLength::Fraction(0.14),
-                        DefiniteLength::Fraction(0.35),
-                        DefiniteLength::Fraction(0.13),
-                        DefiniteLength::Fraction(0.11),
-                        DefiniteLength::Fraction(0.09),
-                    ],
+                    column_fractions
+                        .into_iter()
+                        .map(DefiniteLength::Fraction)
+                        .collect(),
                     vec![
                         TableResizeBehavior::Resizable;
                         GRAPH_LAYOUT_TABLE_OFFSET + TABLE_COLUMN_COUNT
@@ -2034,6 +2068,10 @@ impl GitGraph {
                 GRAPH_LAYOUT_TABLE_OFFSET + TABLE_COLUMN_COUNT
             },
         );
+        if let Some(layout) = &saved_layout {
+            column_visibility =
+                TableRow::from_vec(layout.hidden_columns.clone(), column_visibility.cols());
+        }
         if !matches!(log_source, LogSource::Path(_))
             && let Some(is_refs_hidden) = column_visibility
                 .as_mut_slice()
@@ -2066,6 +2104,11 @@ impl GitGraph {
             }
         })
         .detach();
+
+        if !matches!(log_source, LogSource::Path(_)) {
+            cx.observe(&column_widths, |this, _, cx| this.save_graph_layout(cx))
+                .detach();
+        }
 
         let mut this = GitGraph {
             focus_handle,
@@ -2106,6 +2149,7 @@ impl GitGraph {
             nav_history: None,
             compare_anchor: None,
             is_in_sidebar: false,
+            _save_graph_layout_task: None,
         };
 
         this.fetch_initial_graph_data(cx);
@@ -3705,7 +3749,45 @@ impl GitGraph {
             *slot = !*slot;
             // Column visibility is persisted per item, so schedule a workspace serialization.
             cx.emit(ItemEvent::Edit);
+            self.save_graph_layout(cx);
         }
+    }
+
+    fn save_graph_layout(&mut self, cx: &mut Context<Self>) {
+        if self.is_path_history() {
+            return;
+        }
+        let Some(column_fractions) = self
+            .column_widths
+            .read(cx)
+            .preview_widths()
+            .as_slice()
+            .iter()
+            .map(|width| match width {
+                DefiniteLength::Fraction(fraction) => Some(*fraction),
+                DefiniteLength::Absolute(_) => None,
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return;
+        };
+        let layout = SavedGraphLayout {
+            column_fractions,
+            hidden_columns: self.column_visibility.as_slice().to_vec(),
+        };
+        let Some(serialized_layout) = serde_json::to_string(&layout).log_err() else {
+            return;
+        };
+        let key_value_store = KeyValueStore::global(cx);
+        self._save_graph_layout_task = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(GRAPH_LAYOUT_SAVE_DELAY)
+                .await;
+            key_value_store
+                .write_kvp(GRAPH_LAYOUT_KEY.to_string(), serialized_layout)
+                .await
+                .log_err();
+        }));
     }
 
     fn deploy_header_context_menu(

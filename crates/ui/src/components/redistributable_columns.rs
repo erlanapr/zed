@@ -564,8 +564,9 @@ pub fn bind_redistributable_columns(
             }
         })
         .on_drop::<DraggedColumn>(move |_, _, cx| {
-            columns_state.update(cx, |columns, _| {
+            columns_state.update(cx, |columns, cx| {
                 columns.commit_preview();
+                cx.notify();
             });
         })
 }
