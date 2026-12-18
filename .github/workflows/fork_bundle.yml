@@ -2,16 +2,21 @@ name: fork_bundle
 
 on:
   push:
-    branches:
-      - vscode-git-graph
+    tags:
+      - vscode-git-graph-*
   workflow_dispatch:
     inputs:
+      tag:
+        description: Existing release tag to build and upload to
+        required: true
+        type: string
       platforms:
         description: Platforms to bundle
         type: choice
         default: all
         options:
           - all
+          - macos
           - linux
           - windows
 
@@ -19,18 +24,41 @@ permissions:
   contents: write
 
 concurrency:
-  group: fork_bundle
+  group: fork_bundle-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: '1'
-  RELEASE_TAG: v1.33.0-vscode-git-graph
+  RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
 
 jobs:
+  bundle_macos_aarch64:
+    if: ${{ github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'macos' }}
+    runs-on: macos-15
+    timeout-minutes: 300
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf ~/Library/Android /Users/runner/hostedtoolcache/CodeQL /Users/runner/.dotnet /usr/local/share/dotnet
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Bundle
+        run: ./script/bundle-mac aarch64-apple-darwin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zed-macos-aarch64
+          path: target/aarch64-apple-darwin/release/Zed-aarch64.dmg
+          if-no-files-found: error
+
   bundle_linux_x86_64:
-    if: ${{ github.event_name == 'push' || inputs.platforms != 'windows' }}
+    if: ${{ github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'linux' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     env:
@@ -43,6 +71,8 @@ jobs:
           sudo docker image prune --all --force
           df -h /
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
       - name: Install Linux dependencies
         run: ./script/linux
       - name: Download WASI SDK
@@ -56,13 +86,15 @@ jobs:
           if-no-files-found: error
 
   bundle_windows_x86_64:
-    if: ${{ github.event_name == 'push' || inputs.platforms != 'linux' }}
+    if: ${{ github.event_name == 'push' || inputs.platforms == 'all' || inputs.platforms == 'windows' }}
     runs-on: windows-2022
     timeout-minutes: 300
     env:
       ZED_WORKSPACE: ${{ github.workspace }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
       - name: Expose Visual Studio at the path bundle-windows.ps1 expects
         shell: pwsh
         run: |
@@ -84,25 +116,41 @@ jobs:
           path: target/Zed-x86_64.exe
           if-no-files-found: error
 
-  upload_to_release:
-    needs: [bundle_linux_x86_64, bundle_windows_x86_64]
-    if: ${{ !cancelled() && (needs.bundle_linux_x86_64.result == 'success' || needs.bundle_windows_x86_64.result == 'success') }}
-    runs-on: ubuntu-22.04
+  publish_release:
+    needs: [bundle_macos_aarch64, bundle_linux_x86_64, bundle_windows_x86_64]
+    if: ${{ !cancelled() && contains(needs.*.result, 'success') }}
+    runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          sparse-checkout: .github
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Upload to release
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file .github/fork_release_notes.md
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "Zed with VS Code-style Git Graph ($RELEASE_TAG)" \
+              --notes-file .github/fork_release_notes.md
+          fi
+      - name: Upload bundles
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           assets=()
-          if [ -f artifacts/zed-linux-x86_64/zed-linux-x86_64.tar.gz ]; then
-            mv artifacts/zed-linux-x86_64/zed-linux-x86_64.tar.gz "Zed-${RELEASE_TAG#v}-linux-x86_64.tar.gz"
-            assets+=("Zed-${RELEASE_TAG#v}-linux-x86_64.tar.gz")
-          fi
-          if [ -f artifacts/zed-windows-x86_64/Zed-x86_64.exe ]; then
-            mv artifacts/zed-windows-x86_64/Zed-x86_64.exe "Zed-${RELEASE_TAG#v}-windows-x86_64-setup.exe"
-            assets+=("Zed-${RELEASE_TAG#v}-windows-x86_64-setup.exe")
-          fi
+          add_asset() {
+            if [ -f "$1" ]; then
+              mv "$1" "$2"
+              assets+=("$2")
+            fi
+          }
+          add_asset artifacts/zed-macos-aarch64/Zed-aarch64.dmg "Zed-${RELEASE_TAG}-macos-arm64.dmg"
+          add_asset artifacts/zed-linux-x86_64/zed-linux-x86_64.tar.gz "Zed-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          add_asset artifacts/zed-windows-x86_64/Zed-x86_64.exe "Zed-${RELEASE_TAG}-windows-x86_64-setup.exe"
           gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
