@@ -6,6 +6,7 @@ use crate::{
     },
     commit_tooltip::CommitAvatar,
     commit_view::{CommitView, CommitViewOptions},
+    file_history_panel::FileHistoryPanel,
     git_status_icon,
     git_timestamp::format_git_timestamp,
 };
@@ -86,6 +87,7 @@ const REFS_COLUMN_INDEX: usize = 0;
 const GRAPH_COLUMN_INDEX: usize = 1;
 const GRAPH_LAYOUT_TABLE_OFFSET: usize = 2;
 const ROW_VERTICAL_PADDING: Pixels = px(4.0);
+const PATH_HISTORY_COMMIT_COLUMN_INDEX: usize = 3;
 
 const REF_CHIP_GAP: Rems = rems(0.25);
 const REF_LABEL_PADDING: Rems = rems(0.375);
@@ -1333,8 +1335,16 @@ pub fn init(cx: &mut App) {
                     div.on_action(move |_: &git::FileHistory, window, cx| {
                         let git_store = git_store.clone();
                         workspace
-                            .update(cx, |workspace, cx| {
-                                open_or_reuse_graph(
+                            .update(cx, |workspace, cx| match &log_source {
+                                LogSource::Path(repo_path) => FileHistoryPanel::show_history(
+                                    workspace,
+                                    repo_id,
+                                    git_store,
+                                    repo_path.clone(),
+                                    window,
+                                    cx,
+                                ),
+                                _ => open_or_reuse_graph(
                                     workspace,
                                     repo_id,
                                     git_store,
@@ -1342,7 +1352,7 @@ pub fn init(cx: &mut App) {
                                     None,
                                     window,
                                     cx,
-                                );
+                                ),
                             })
                             .ok();
                     })
@@ -1709,6 +1719,7 @@ pub struct GitGraph {
     context_menu: Option<GitGraphContextMenu>,
     table_interaction_state: Entity<TableInteractionState>,
     column_widths: Entity<RedistributableColumnsState>,
+    is_in_sidebar: bool,
     /// Per-column visibility mask owned by the view (not the resize state) so columns can be
     /// hidden regardless of whether the table is resizable. `true` means the column is hidden.
     column_visibility: TableRow<bool>,
@@ -2040,10 +2051,50 @@ impl GitGraph {
             pending_select_sha: None,
             nav_history: None,
             compare_anchor: None,
+            is_in_sidebar: false,
         };
 
         this.fetch_initial_graph_data(cx);
         this
+    }
+
+    pub(crate) fn new_file_history_sidebar(
+        repo_id: RepositoryId,
+        git_store: Entity<GitStore>,
+        workspace: WeakEntity<Workspace>,
+        repo_path: RepoPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut graph = Self::new(
+            repo_id,
+            git_store,
+            workspace,
+            Some(LogSource::Path(repo_path)),
+            window,
+            cx,
+        );
+        graph.is_in_sidebar = true;
+        graph.column_widths = cx.new(|_cx| {
+            RedistributableColumnsState::new(
+                4,
+                vec![
+                    DefiniteLength::Fraction(0.52),
+                    DefiniteLength::Fraction(0.26),
+                    DefiniteLength::Fraction(0.22),
+                    DefiniteLength::Fraction(0.10),
+                ],
+                vec![TableResizeBehavior::Resizable; 4],
+            )
+        });
+        if let Some(is_commit_hidden) = graph
+            .column_visibility
+            .as_mut_slice()
+            .get_mut(PATH_HISTORY_COMMIT_COLUMN_INDEX)
+        {
+            *is_commit_hidden = true;
+        }
+        graph
     }
 
     fn on_repository_event(
@@ -3139,12 +3190,18 @@ impl GitGraph {
             return;
         };
 
-        let commit_view_options = CommitViewOptions {
-            reveal_file: match &self.log_source {
-                LogSource::Path(path) => Some(path.clone()),
-                _ => None,
+        let commit_view_options = match &self.log_source {
+            LogSource::Path(path) if self.is_in_sidebar => CommitViewOptions {
+                file_filter: Some(path.clone()),
+                reveal_file: Some(path.clone()),
+                open_as_preview: true,
+                ..Default::default()
             },
-            ..Default::default()
+            LogSource::Path(path) => CommitViewOptions {
+                reveal_file: Some(path.clone()),
+                ..Default::default()
+            },
+            _ => CommitViewOptions::default(),
         };
 
         CommitView::open(
@@ -4733,7 +4790,7 @@ impl GitGraph {
 
         self.select_entry(entry_idx, scroll_strategy, cx);
 
-        if event.click_count() >= 2 {
+        if self.is_in_sidebar || event.click_count() >= 2 {
             self.open_commit_view(entry_idx, window, cx);
         }
     }
@@ -5416,7 +5473,7 @@ impl Render for GitGraph {
                 // Registering a drop target ends the drag here; the ratio was
                 // already applied while dragging.
                 .on_drop::<DraggedSplitHandle>(|_, _, _| {})
-                .when(self.selected_entry_idx.is_some(), |this| {
+                .when(self.selected_entry_idx.is_some() && !self.is_in_sidebar, |this| {
                     this.child(self.render_commit_view_resize_handle(window, cx))
                         .child(self.render_commit_detail_panel(window, cx))
                 })

@@ -200,6 +200,9 @@ pub struct CommitViewOptions {
     /// If the file is absent from the displayed diff, normal loading is
     /// unchanged.
     pub reveal_file: Option<RepoPath>,
+    /// Opens the view in the active pane without focusing it, replacing a view
+    /// previously opened this way for the same `file_filter`.
+    pub open_as_preview: bool,
 }
 
 impl CommitView {
@@ -339,12 +342,15 @@ impl CommitView {
                 let mut commit_diff = commit_diff.log_err()?;
                 let commit_details = commit_details.log_err()?;
 
-                // Filter to specific file if requested
-                if let Some(ref filter_path) = options.file_filter {
-                    commit_diff.files.retain(|f| &f.path == filter_path);
+                if let Some(ref filter_path) = options.file_filter
+                    && commit_diff.files.iter().any(|file| &file.path == filter_path)
+                {
+                    commit_diff.files.retain(|file| &file.path == filter_path);
                 }
 
                 let repo = repo.upgrade()?;
+                let open_as_preview = options.open_as_preview;
+                let file_filter = options.file_filter.clone();
 
                 workspace
                     .update_in(cx, |workspace, window, cx| {
@@ -364,32 +370,33 @@ impl CommitView {
                             )
                         });
 
-                        let pane = workspace.active_pane();
+                        let pane = workspace.active_pane().clone();
+                        let focus_commit_view = !open_as_preview;
                         pane.update(cx, |pane, cx| {
-                            let ix = pane.items().position(|item| {
-                                let commit_view = item.downcast::<CommitView>();
-                                commit_view
-                                    .is_some_and(|view| view.read(cx).commit.sha == commit_sha)
+                            let replaced_view = pane
+                                .items()
+                                .filter_map(|item| item.downcast::<CommitView>())
+                                .find(|view| {
+                                    let view = view.read(cx);
+                                    if open_as_preview {
+                                        view.file_filter.is_some() && view.file_filter == file_filter
+                                    } else {
+                                        view.commit.sha == commit_sha
+                                    }
+                                });
+                            let destination_index = replaced_view.and_then(|replaced_view| {
+                                let index = pane.index_for_item(&replaced_view);
+                                pane.remove_item(replaced_view.item_id(), false, false, window, cx);
+                                index
                             });
-                            if let Some(ix) = ix {
-                                let existing = pane
-                                    .items()
-                                    .filter_map(|item| item.downcast::<CommitView>())
-                                    .find(|view| view.read(cx).commit.sha == commit_sha)
-                                    .unwrap();
-
-                                pane.remove_item(existing.item_id(), false, false, window, cx);
-                                pane.add_item(
-                                    Box::new(commit_view),
-                                    true,
-                                    true,
-                                    Some(ix),
-                                    window,
-                                    cx,
-                                );
-                            } else {
-                                pane.add_item(Box::new(commit_view), true, true, None, window, cx);
-                            }
+                            pane.add_item(
+                                Box::new(commit_view),
+                                focus_commit_view,
+                                focus_commit_view,
+                                destination_index,
+                                window,
+                                cx,
+                            );
                         })
                     })
                     .log_err()
@@ -412,6 +419,7 @@ impl CommitView {
             stash,
             file_filter,
             reveal_file,
+            open_as_preview: _,
         } = options;
         let language_registry = project.read(cx).languages().clone();
         let is_shallow_boundary = commit_diff.is_shallow_boundary;
@@ -837,6 +845,7 @@ impl CommitView {
                                                         stash,
                                                         file_filter,
                                                         reveal_file,
+                                                        open_as_preview: false,
                                                     },
                                                     false,
                                                     window,
@@ -872,6 +881,7 @@ impl CommitView {
                                         stash,
                                         file_filter: file_filter.clone(),
                                         reveal_file: reveal_file.clone(),
+                                        open_as_preview: false,
                                     },
                                     true,
                                     window,
