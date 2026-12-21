@@ -682,12 +682,14 @@ fn open_buffer_blame_at_revision(
         .spawn(cx, {
             let workspace = workspace.clone();
             async move |cx| {
-                let (language_registry, worktree_id) =
+                let (language_registry, worktree_id, working_tree_path) =
                     workspace.read_with(cx, |workspace, cx| {
                         let project = workspace.project().read(cx);
+                        let repository = repository.read(cx);
                         (
                             project.languages().clone(),
-                            worktree_id_for_repo_path(repository.read(cx), project, &path, cx),
+                            worktree_id_for_repo_path(repository, project, &path, cx),
+                            repository.repo_path_to_project_path(&path, cx),
                         )
                     })?;
                 let worktree_id = worktree_id.context("project has no worktrees")?;
@@ -721,6 +723,7 @@ fn open_buffer_blame_at_revision(
                 let file = Arc::new(GitBlob {
                     path: path.clone(),
                     worktree_id,
+                    working_tree_path,
                     is_deleted: false,
                     is_binary: false,
                     display_name: display_name.clone(),

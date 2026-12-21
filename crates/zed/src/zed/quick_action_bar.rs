@@ -25,6 +25,7 @@ use ui::{
     ButtonStyle, ContextMenu, ContextMenuEntry, DocumentationSide, IconButton, IconName, IconSize,
     PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*,
 };
+use util::ResultExt as _;
 use vim_mode_setting::{HelixModeSetting, VimModeSetting};
 use workspace::item::ItemBufferKind;
 use workspace::{
@@ -159,6 +160,39 @@ impl Render for QuickActionBar {
                 },
             )
         });
+
+        let open_file_button = git_ui::commit_view::working_tree_path(editor_value, cx).map(
+            |project_path| {
+                QuickActionBarButton::new(
+                    "open file at head",
+                    IconName::File,
+                    false,
+                    Box::new(git_ui::commit_view::OpenFileAtHead),
+                    focus_handle.clone(),
+                    "Open File",
+                    {
+                        let workspace = self.workspace.clone();
+                        move |_, window, cx| {
+                            workspace
+                                .update(cx, |workspace, cx| {
+                                    workspace
+                                        .open_path_preview(
+                                            project_path.clone(),
+                                            None,
+                                            true,
+                                            false,
+                                            true,
+                                            window,
+                                            cx,
+                                        )
+                                        .detach_and_log_err(cx);
+                                })
+                                .log_err();
+                        }
+                    },
+                )
+            },
+        );
 
         let assistant_button = QuickActionBarButton::new(
             "toggle inline assistant",
@@ -714,6 +748,7 @@ impl Render for QuickActionBar {
             .gap(DynamicSpacing::Base01.rems(cx))
             .children(self.render_repl_menu(cx))
             .children(self.render_preview_button(cx))
+            .children(open_file_button)
             .children(search_button)
             .when(
                 AgentSettings::get_global(cx).enabled(cx) && AgentSettings::get_global(cx).button,

@@ -71,8 +71,32 @@ pub fn init(cx: &mut App) {
         workspace.register_action(|workspace, _: &PopCurrentStash, window, cx| {
             CommitView::pop_stash(workspace, window, cx);
         });
+        workspace.register_action(|workspace, _: &OpenFileAtHead, window, cx| {
+            let Some(project_path) = workspace
+                .active_item_as::<Editor>(cx)
+                .and_then(|editor| working_tree_path(editor.read(cx), cx))
+            else {
+                return;
+            };
+            workspace
+                .open_path_preview(project_path, None, true, false, true, window, cx)
+                .detach_and_log_err(cx);
+        });
     })
     .detach();
+}
+
+pub fn working_tree_path(editor: &Editor, cx: &App) -> Option<ProjectPath> {
+    let buffer = editor.buffer().read(cx).as_singleton()?;
+    let file = buffer.read(cx).file()?;
+    let blob = (file.as_ref() as &dyn Any).downcast_ref::<GitBlob>()?;
+    let project_path = blob.working_tree_path.clone()?;
+    editor
+        .project()?
+        .read(cx)
+        .entry_for_path(&project_path, cx)
+        .is_some()
+        .then_some(project_path)
 }
 
 pub struct CommitView {
@@ -99,6 +123,7 @@ pub struct CommitView {
 pub(crate) struct GitBlob {
     pub(crate) path: RepoPath,
     pub(crate) worktree_id: WorktreeId,
+    pub(crate) working_tree_path: Option<ProjectPath>,
     pub(crate) is_deleted: bool,
     pub(crate) is_binary: bool,
     pub(crate) display_name: String,
@@ -595,11 +620,13 @@ impl CommitView {
             raw_new_text
         };
 
-        let worktree_id = repository
-            .read_with(cx, |repository, cx| {
-                worktree_id_for_repo_path(repository, project.read(cx), &file.path, cx)
-            })
-            .context("project has no worktrees")?;
+        let (worktree_id, working_tree_path) = repository.read_with(cx, |repository, cx| {
+            (
+                worktree_id_for_repo_path(repository, project.read(cx), &file.path, cx),
+                repository.repo_path_to_project_path(&file.path, cx),
+            )
+        });
+        let worktree_id = worktree_id.context("project has no worktrees")?;
 
         let short_sha = commit_sha
             .get(0..git::SHORT_SHA_LENGTH)
@@ -615,6 +642,7 @@ impl CommitView {
             is_deleted,
             is_binary,
             worktree_id,
+            working_tree_path,
             display_name,
         }) as Arc<dyn language::File>;
 
@@ -1977,6 +2005,7 @@ mod tests {
         let blob = Arc::new(GitBlob {
             path: RepoPath::new("notes.md").unwrap(),
             worktree_id: WorktreeId::from_usize(0),
+            working_tree_path: None,
             is_deleted: false,
             is_binary: false,
             display_name: "abc1234 - notes.md".into(),
@@ -2042,6 +2071,7 @@ mod tests {
                 let blob = Arc::new(GitBlob {
                     path: RepoPath::new(path).expect("valid repository path"),
                     worktree_id: WorktreeId::from_usize(0),
+                    working_tree_path: None,
                     is_deleted: false,
                     is_binary: false,
                     display_name: display_name.to_string(),
